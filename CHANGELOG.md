@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] - ReleaseDate
 
+### Added
+
+* **Runtime brightness via the `OE` window.** New `BrightnessControl` trait
+  (`set_brightness(0..=255)`, `brightness()`, `set_oe_window(clocks)`,
+  `oe_window()`) on all six framebuffers and the `tiling` wrappers. Dimming
+  narrows the per-clock `OE` window inside the existing blanking spans instead of
+  scaling colour values, so every plane keeps its BCM weight and colour depth
+  survives down to `1/COLS` of full scale. `BCM_SEQUENCE`, peak current and the
+  refresh cadence are unchanged, so drivers need no changes; `COLS` reproduces
+  full brightness bit for bit, and `set_pixel()` / `erase()` keep the window.
+  Costs +4 bytes per framebuffer and one buffer pass per change. New helpers
+  `brightness_to_window()` / `window_to_brightness()`.
+
 ## [0.13.0] - 2026-10-07
 
 ### Changed

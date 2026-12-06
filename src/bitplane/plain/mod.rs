@@ -83,7 +83,7 @@ pub(crate) use crate::pinmap::PINMAP;
 pub(crate) use crate::pinmap::{
     ADDR_SHIFT, COLOR0_MASK, COLOR0_SHIFT, COLOR1_MASK, COLOR1_SHIFT, COLOR_MASK, LATCH_BIT, OE_BIT,
 };
-pub(crate) use crate::{INTER_ROW_BLANK, LEAD_BLANK_DELAY, TRAIL_BLANK_DELAY};
+pub(crate) use crate::{oe_span, oe_window_range, INTER_ROW_BLANK};
 
 // The OE *level* constants stay local: their default polarity differs between
 // this module (standard active-low) and the deprecated `plain` module
@@ -114,12 +114,43 @@ pub(crate) const fn map_index(i: usize) -> usize {
     }
 }
 
+/// Column range of a 16-bit plain pixel row that may drive `OE` active.
+///
+/// The latch rides in the pixel stream as the final entry and is always
+/// blanked, so the span stops one column short of `COLS`. `lead-blank-*` and
+/// `trail-blank-*` shrink it further; see [`crate::oe_span`].
+#[inline]
+pub(crate) const fn oe_span_16<const COLS: usize>() -> (usize, usize) {
+    oe_span(COLS, true, true, true)
+}
+
+/// The `[start, end)` window actually lit for an `on_clocks`-wide request.
+///
+/// Clamped to the span above and centred in it, so it can never reach the
+/// blanked columns. `on_clocks >= COLS` yields the full-brightness span.
+///
+/// This is the single primitive both the template builder and the runtime
+/// `set_oe_window()` pass work from, so the two can never disagree.
+#[inline]
+pub(crate) const fn oe_window_16<const COLS: usize>(on_clocks: usize) -> (usize, usize) {
+    let (lo, hi) = oe_span_16::<COLS>();
+    oe_window_range(lo, hi, on_clocks)
+}
+
 /// Builds the per-row pixel template with trail blank, active pixels, lead
-/// blank, and latch embedded within the COLS entries.
+/// blank, the runtime `OE` window and the latch embedded within the COLS
+/// entries.
+///
+/// `on_clocks >= COLS` builds the full-brightness template.
 #[allow(clippy::absurd_extreme_comparisons)]
 #[inline]
-pub(crate) const fn make_data_template<const COLS: usize>(addr: u8) -> [Entry; COLS] {
+pub(crate) const fn make_data_template<const COLS: usize>(
+    addr: u8,
+    on_clocks: usize,
+) -> [Entry; COLS] {
     let mut data = [Entry::new(); COLS];
+    // Hoisted out of the loop: the window is constant for the whole row.
+    let (start, end) = oe_window_16::<COLS>(on_clocks);
     let mut i = 0;
 
     while i < COLS {
@@ -128,7 +159,7 @@ pub(crate) const fn make_data_template<const COLS: usize>(addr: u8) -> [Entry; C
 
         if i == COLS - 1 {
             entry.0 |= LATCH_BIT;
-        } else if i >= TRAIL_BLANK_DELAY && i < COLS.saturating_sub(LEAD_BLANK_DELAY + 1) {
+        } else if i >= start && i < end {
             entry.0 = (entry.0 & !OE_BIT) | OE_ACTIVE;
         }
 
@@ -190,6 +221,16 @@ impl Entry {
 
     pub(crate) fn mask_raw(&mut self, mask: u16) {
         self.0 &= mask;
+    }
+
+    /// Drives the `OE` bit to the active/blank level, leaving every other bit
+    /// (colour, address, latch) untouched.
+    ///
+    /// This is the only place the runtime window touches a word, so the
+    /// `invert-oe` polarity lives in exactly one expression.
+    #[inline]
+    pub(crate) const fn set_oe_active(&mut self, active: bool) {
+        self.0 = (self.0 & !OE_BIT) | if active { OE_ACTIVE } else { OE_BLANK };
     }
 
     // The colour bit positions/masks come from `crate::pinmap` so they follow

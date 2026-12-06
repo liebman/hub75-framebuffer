@@ -104,6 +104,14 @@
 //! …
 //! plane  PLANES-1 (MSB) × 2^(PLANES-2) → rows[r].planes[PLANES-1]
 //! ```
+//!
+//! # Runtime brightness
+//!
+//! The blanking spans above double as the brightness window: dimming narrows it
+//! at run time via [`BrightnessControl`] and `set_oe_window()`, rewriting only
+//! the `OE` bits of the pixel entries in the centre of each plane's active span.
+//! Every plane keeps its BCM weight, so the geometry described here is never
+//! violated.
 
 use core::convert::Infallible;
 
@@ -111,13 +119,15 @@ use embedded_graphics::pixelcolor::RgbColor;
 use embedded_graphics::prelude::{DrawTarget, OriginDimensions, Point, Size};
 
 use super::{
-    map_index, Address, Entry, ADDR_TABLE, INTER_ROW_BLANK, LEAD_BLANK_DELAY, OE_ACTIVE, OE_BLANK,
-    TRAIL_BLANK_DELAY,
+    map_index, oe_window_8_row, Address, Entry, ADDR_TABLE, INTER_ROW_BLANK, OE_ACTIVE, OE_BLANK,
 };
 use crate::Color;
+use crate::{
+    brightness_to_window, window_to_brightness, BrightnessControl, FrameBufferOperations,
+    MutableFrameBuffer,
+};
 use crate::{map_row_index, slot_addresses};
 use crate::{BcmLenReps, FrameBuffer, BCM_SEQUENCE_CAPACITY};
-use crate::{FrameBufferOperations, MutableFrameBuffer};
 
 /// One bit-plane's payload for a single scan row: `COLS` pixel bytes
 /// followed by the four address bytes that latch the shifted data and select
@@ -207,6 +217,35 @@ const fn bcm_sequence<const COLS: usize, const PLANES: usize>(
     seq
 }
 
+/// `(trail_blank, lead_blank)` flags for plane `p`.
+///
+/// Plane 0 is shifted out on the current row address and its address bytes
+/// perform the address change, so it takes the lead blank; plane 1 follows
+/// that change and takes the trail blank. With a single plane both apply.
+///
+/// Shared by [`RowData::format`] and the runtime OE window so the two can never
+/// disagree about which columns belong to which blanking region.
+#[inline]
+const fn plane_blanking(p: usize, planes: usize) -> (bool, bool) {
+    let trail = p == 1 || (p == 0 && planes == 1);
+    let lead = p == 0;
+    (trail, lead)
+}
+
+/// The `[start, end)` window lit for plane `p`'s blanking flags.
+///
+/// Clamped to the plane's active span and centred in it, so it can never reach
+/// the blanked columns or the address bytes. `on_clocks >= COLS` yields the
+/// full span, which is exactly what the compile-time template lights.
+#[inline]
+const fn oe_window<const COLS: usize>(
+    trail_blank: bool,
+    lead_blank: bool,
+    on_clocks: usize,
+) -> (usize, usize) {
+    oe_window_8_row::<COLS>(trail_blank, lead_blank, on_clocks)
+}
+
 /// Builds a per-plane pixel template for the row-major layout.
 ///
 /// Blanking is applied only around the single address change, which happens
@@ -219,20 +258,25 @@ const fn bcm_sequence<const COLS: usize, const PLANES: usize>(
 ///   plane 0 when `PLANES == 1`).
 /// - `lead_blank`: blank the `LEAD_BLANK_DELAY` trailing entries — used by
 ///   plane 0, whose address bytes change the row address.
+/// - `on_clocks`: width of the runtime `OE` window folded into the template
+///   (`COLS` = full brightness).
 #[inline]
 #[allow(clippy::absurd_extreme_comparisons)]
 const fn make_row_plane_template<const COLS: usize>(
     trail_blank: bool,
     lead_blank: bool,
+    on_clocks: usize,
 ) -> [Entry; COLS] {
-    let trailing = if lead_blank { LEAD_BLANK_DELAY } else { 0 };
-    let lead_start = COLS.saturating_sub(trailing);
-
     let mut data = [Entry::new(); COLS];
+    // Hoisted out of the loop: the window is constant for the whole row.
+    let (start, end) = oe_window::<COLS>(trail_blank, lead_blank, on_clocks);
     let mut i = 0;
     while i < COLS {
-        let blanked = (trail_blank && i < TRAIL_BLANK_DELAY) || i >= lead_start;
-        data[map_index(i)].0 = if blanked { OE_BLANK } else { OE_ACTIVE };
+        data[map_index(i)].0 = if i >= start && i < end {
+            OE_ACTIVE
+        } else {
+            OE_BLANK
+        };
         i += 1;
     }
     data
@@ -268,14 +312,15 @@ impl<const COLS: usize, const PLANES: usize> RowData<COLS, PLANES> {
     /// bytes. The address change happens inside plane 0's address bytes, so
     /// plane 0 gets the lead blank and plane 1 gets the trail blank (plane 0
     /// gets both when `PLANES == 1`). All other planes run full-width.
-    const fn format(&mut self, addr: u8) {
+    ///
+    /// `on_clocks` is the runtime `OE` window folded into the templates.
+    const fn format(&mut self, addr: u8, on_clocks: usize) {
         let src_addr = ADDR_TABLE[addr as usize];
 
         let mut p = 0;
         while p < PLANES {
-            let trail_blank = p == 1 || (p == 0 && PLANES == 1);
-            let lead_blank = p == 0;
-            let template = make_row_plane_template::<COLS>(trail_blank, lead_blank);
+            let (trail_blank, lead_blank) = plane_blanking(p, PLANES);
+            let template = make_row_plane_template::<COLS>(trail_blank, lead_blank, on_clocks);
             let mut c = 0;
             while c < COLS {
                 self.planes[p].data[c] = template[c];
@@ -296,6 +341,27 @@ impl<const COLS: usize, const PLANES: usize> RowData<COLS, PLANES> {
             i += 1;
         }
     }
+
+    /// Rewrites only the `OE` bit of every pixel entry for the given window.
+    ///
+    /// Colour bits, the address bytes and the inter-row gap are untouched.
+    /// `on_clocks >= COLS` restores the full-brightness template.
+    const fn apply_oe_window(&mut self, on_clocks: usize) {
+        let mut p = 0;
+        while p < PLANES {
+            let (trail_blank, lead_blank) = plane_blanking(p, PLANES);
+            // Hoisted out of the column loop: constant for the whole plane row.
+            let (start, end) = oe_window::<COLS>(trail_blank, lead_blank, on_clocks);
+
+            let mut c = 0;
+            while c < COLS {
+                self.planes[p].data[map_index(c)].set_oe_active(c >= start && c < end);
+                c += 1;
+            }
+
+            p += 1;
+        }
+    }
 }
 
 /// Row-major BCM framebuffer for row-by-row Binary Code Modulation.
@@ -311,6 +377,10 @@ impl<const COLS: usize, const PLANES: usize> RowData<COLS, PLANES> {
 #[repr(C, align(4))]
 pub struct DmaFrameBuffer<const NROWS: usize, const COLS: usize, const PLANES: usize> {
     pub(crate) rows: [RowData<COLS, PLANES>; NROWS],
+    /// Number of pixel-clock cycles per scan row that `OE` is driven active.
+    /// `COLS` (the initial value) means "no windowing" — exactly the
+    /// full-brightness template. See [`BrightnessControl`].
+    pub(crate) oe_window: u32,
 }
 
 impl<const NROWS: usize, const COLS: usize, const PLANES: usize>
@@ -339,6 +409,7 @@ impl<const NROWS: usize, const COLS: usize, const PLANES: usize>
     pub const fn new() -> Self {
         assert!(NROWS >= 1 && NROWS <= 32, "NROWS must be within 1..=32");
         assert!(PLANES >= 1 && PLANES <= 8, "PLANES must be within 1..=8");
+        assert!(COLS <= u32::MAX as usize, "COLS must fit in u32");
         #[cfg(feature = "esp32-ordering")]
         assert!(
             COLS % 4 == 0,
@@ -346,6 +417,7 @@ impl<const NROWS: usize, const COLS: usize, const PLANES: usize>
         );
         let mut instance = Self {
             rows: [RowData::new(); NROWS],
+            oe_window: COLS as u32,
         };
         instance.format();
         instance
@@ -383,14 +455,72 @@ impl<const NROWS: usize, const COLS: usize, const PLANES: usize>
     /// Every plane carries the current row address; blanking is applied
     /// around the plane0→plane1 address change. See the module-level
     /// documentation for the exact distribution.
+    ///
+    /// The current [`BrightnessControl`] window is folded into the same pass, so
+    /// re-initialising never resets the brightness to full.
     #[inline]
     pub const fn format(&mut self) {
+        let on_clocks = self.oe_window as usize;
         let mut slot = 0;
         while slot < NROWS {
             let (_, addr) = slot_addresses::<NROWS>(slot);
-            self.rows[slot].format(addr);
+            self.rows[slot].format(addr, on_clocks);
             slot += 1;
         }
+    }
+
+    /// Sets the `OE` window: how many pixel-clock cycles of each scan row the
+    /// LEDs are lit.
+    ///
+    /// Only the `OE` bit of every pixel entry is rewritten — colour bits, the
+    /// four address bytes, the blanking delays and the inter-row gap are all
+    /// preserved, and drawing or erasing afterwards leaves the window in
+    /// place. Every bit-plane receives the same window, so the BCM weights
+    /// (and therefore colour depth and colour balance) are unchanged.
+    ///
+    /// Values above `COLS` are clamped to it, and `COLS` reproduces the
+    /// full-brightness template bit for bit. The call is absolute and
+    /// idempotent: applying the same window twice is free.
+    ///
+    /// # Concurrency
+    ///
+    /// This takes `&mut self`, so the framebuffer must not be streamed by DMA
+    /// while it runs — apply the window to the hidden buffer of a
+    /// double-buffered pair, then swap. See [`BrightnessControl`].
+    #[inline]
+    pub fn set_oe_window(&mut self, on_clocks: usize) {
+        let on_clocks = if on_clocks > COLS { COLS } else { on_clocks };
+        if self.oe_window as usize == on_clocks {
+            return;
+        }
+        self.oe_window = on_clocks as u32;
+
+        for row in &mut self.rows {
+            row.apply_oe_window(on_clocks);
+        }
+    }
+
+    /// Number of pixel-clock cycles per scan row that `OE` is currently active.
+    #[must_use]
+    #[inline]
+    pub const fn oe_window(&self) -> usize {
+        self.oe_window as usize
+    }
+
+    /// Sets an 8-bit brightness level: `0` = dark, `255` = full brightness.
+    ///
+    /// Brightness is linear in duty cycle; see [`BrightnessControl`] for the
+    /// double-buffering contract and the gamma caveat.
+    #[inline]
+    pub fn set_brightness(&mut self, level: u8) {
+        self.set_oe_window(brightness_to_window(level, COLS));
+    }
+
+    /// Returns the 8-bit brightness level that reproduces the current window.
+    #[must_use]
+    #[inline]
+    pub const fn brightness(&self) -> u8 {
+        window_to_brightness(self.oe_window as usize, COLS)
     }
 
     /// Erase pixel colours while preserving row control data.
@@ -505,7 +635,8 @@ impl<const NROWS: usize, const COLS: usize, const PLANES: usize> core::fmt::Debu
             .field("row_count", &NROWS)
             .field("planes", &PLANES)
             .field("cols", &COLS)
-            .finish()
+            .field("oe_window", &self.oe_window)
+            .finish_non_exhaustive()
     }
 }
 
@@ -516,6 +647,7 @@ impl<const NROWS: usize, const COLS: usize, const PLANES: usize> defmt::Format
     fn format(&self, f: defmt::Formatter) {
         defmt::write!(f, "DmaFrameBuffer<{}, {}, {}>", NROWS, COLS, PLANES);
         defmt::write!(f, " size: {}", core::mem::size_of_val(self));
+        defmt::write!(f, " oe_window: {}", self.oe_window);
     }
 }
 
@@ -574,6 +706,22 @@ impl<const NROWS: usize, const COLS: usize, const PLANES: usize> MutableFrameBuf
 {
 }
 
+impl<const NROWS: usize, const COLS: usize, const PLANES: usize> BrightnessControl
+    for DmaFrameBuffer<NROWS, COLS, PLANES>
+{
+    const OE_WINDOW_MAX: usize = COLS;
+
+    #[inline]
+    fn oe_window(&self) -> usize {
+        DmaFrameBuffer::<NROWS, COLS, PLANES>::oe_window(self)
+    }
+
+    #[inline]
+    fn set_oe_window(&mut self, on_clocks: usize) {
+        DmaFrameBuffer::<NROWS, COLS, PLANES>::set_oe_window(self, on_clocks);
+    }
+}
+
 impl<const NROWS: usize, const COLS: usize, const PLANES: usize> OriginDimensions
     for DmaFrameBuffer<NROWS, COLS, PLANES>
 {
@@ -606,8 +754,9 @@ impl<const NROWS: usize, const COLS: usize, const PLANES: usize> DrawTarget
 mod tests {
     extern crate std;
 
-    use super::super::{LEAD_BLANK_DELAY, TRAIL_BLANK_DELAY};
+    use super::super::{LATCHED_OE_BIT, OE_ACTIVE};
     use super::*;
+    use crate::{LEAD_BLANK_DELAY, TRAIL_BLANK_DELAY};
     use embedded_graphics::prelude::*;
     use std::format;
 
@@ -671,7 +820,7 @@ mod tests {
 
         for row_idx in 0..16 {
             for p in 0..TEST_PLANES {
-                let expected = make_row_plane_template::<TEST_COLS>(p == 1, p == 0);
+                let expected = make_row_plane_template::<TEST_COLS>(p == 1, p == 0, TEST_COLS);
                 assert_eq!(
                     fb.rows[row_idx].planes[p].data, expected,
                     "row {row_idx} plane {p} doesn't match template"
@@ -839,7 +988,7 @@ mod tests {
 
             // The single plane both precedes and follows the address change,
             // so it gets both the trail blank and the lead blank.
-            let expected = make_row_plane_template::<TEST_COLS>(true, true);
+            let expected = make_row_plane_template::<TEST_COLS>(true, true, TEST_COLS);
             assert_eq!(
                 plane.data, expected,
                 "single plane slot {slot}: template mismatch"
@@ -1405,6 +1554,220 @@ mod tests {
         assert!(
             any_nonzero,
             "gradient should produce at least some non-zero color bits"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Runtime OE window (`set_oe_window` / `set_brightness`)
+    // -----------------------------------------------------------------------
+
+    /// `OE` bit level expected at `col` for plane `p` with `on_clocks`.
+    fn expected_oe(p: usize, col: usize, on_clocks: usize) -> u8 {
+        let (trail, lead) = plane_blanking(p, TEST_PLANES);
+        let (start, end) = oe_window::<TEST_COLS>(trail, lead, on_clocks);
+        if col >= start && col < end {
+            OE_ACTIVE
+        } else {
+            OE_BLANK
+        }
+    }
+
+    /// Full brightness must reproduce `new()` bit for bit.
+    #[test]
+    fn full_oe_window_matches_new() {
+        let reference = TestBuffer::new();
+        let mut fb = TestBuffer::new();
+        fb.set_oe_window(TEST_COLS);
+        assert_eq!(fb.rows, reference.rows, "COLS window must equal new()");
+
+        fb.set_oe_window(usize::MAX);
+        assert_eq!(fb.rows, reference.rows, "clamped window must equal new()");
+        assert_eq!(fb.oe_window(), TEST_COLS);
+
+        fb.set_brightness(255);
+        assert_eq!(fb.rows, reference.rows, "brightness 255 must equal new()");
+        assert_eq!(fb.brightness(), 255);
+    }
+
+    /// Each plane row lights `min(w, span)` clocks, and the address bytes (which
+    /// carry the latch) always stay blanked.
+    #[test]
+    fn oe_window_counts_active_clocks_per_plane() {
+        let mut fb = TestBuffer::new();
+
+        for on_clocks in [0usize, 1, 2, TEST_COLS / 2, TEST_COLS - 1, TEST_COLS] {
+            fb.set_oe_window(on_clocks);
+
+            for (slot, row) in fb.rows.iter().enumerate() {
+                let (_, addr) = slot_addresses::<16>(slot);
+
+                for p in 0..TEST_PLANES {
+                    let plane = &row.planes[p];
+                    let mut active = 0;
+
+                    for col in 0..TEST_COLS {
+                        let entry = plane.data[map_index(col)];
+                        assert_eq!(
+                            entry.0 & LATCHED_OE_BIT,
+                            expected_oe(p, col, on_clocks),
+                            "slot {slot} plane {p} col {col} window {on_clocks}"
+                        );
+                        if entry.0 & LATCHED_OE_BIT == OE_ACTIVE {
+                            active += 1;
+                        }
+                    }
+
+                    let (trail, lead) = plane_blanking(p, TEST_PLANES);
+                    let (lo, hi) = crate::oe_span(TEST_COLS, trail, lead, false);
+                    let expected = on_clocks.min(hi.saturating_sub(lo));
+                    assert_eq!(
+                        active, expected,
+                        "slot {slot} plane {p} window {on_clocks}: \
+                         {active} lit clocks, expected {expected}"
+                    );
+
+                    // Address bytes are untouched (they carry the latch).
+                    let expected = ADDR_TABLE[addr as usize];
+                    for (i, address) in plane.address.iter().enumerate() {
+                        assert_eq!(
+                            address.0, expected[i].0,
+                            "slot {slot} plane {p} address word {i} changed"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Windows are absolute, keep the drawn colours and survive `format()`.
+    #[test]
+    fn oe_window_is_idempotent_and_preserves_colour() {
+        fn draw(fb: &mut TestBuffer) {
+            for y in 0..32 {
+                for x in 0..TEST_COLS {
+                    fb.set_pixel(
+                        Point::new(x as i32, y as i32),
+                        Color::new((x * 3) as u8, (y * 5) as u8, (x ^ y) as u8),
+                    );
+                }
+            }
+        }
+
+        let mut fb = TestBuffer::new();
+        draw(&mut fb);
+        let full = fb;
+
+        fb.set_oe_window(7);
+        fb.set_oe_window(13);
+        fb.set_oe_window(13);
+
+        let mut direct = TestBuffer::new();
+        draw(&mut direct);
+        direct.set_oe_window(13);
+        assert_eq!(fb.rows, direct.rows, "windows must be absolute");
+
+        // Colour bits are untouched by the window.
+        const COLOUR: u8 = crate::pinmap::LATCHED_COLOR_MASK;
+        for (slot, row) in fb.rows.iter().enumerate() {
+            for p in 0..TEST_PLANES {
+                for col in 0..TEST_COLS {
+                    let idx = map_index(col);
+                    assert_eq!(
+                        row.planes[p].data[idx].0 & COLOUR,
+                        full.rows[slot].planes[p].data[idx].0 & COLOUR,
+                        "colour changed at slot {slot} plane {p} col {col}"
+                    );
+                }
+            }
+        }
+
+        // Growing back to full restores the buffer exactly.
+        fb.set_oe_window(TEST_COLS);
+        assert_eq!(fb.rows, full.rows);
+
+        // `format()` rebuilds the templates with the window folded in.
+        let mut reformatted = TestBuffer::new();
+        reformatted.set_oe_window(5);
+        reformatted.format();
+
+        let mut reference = TestBuffer::new();
+        reference.set_oe_window(5);
+        assert_eq!(reformatted.rows, reference.rows);
+    }
+
+    /// Brightness 0 blanks every pixel entry, and drawing/erasing keeps it.
+    #[test]
+    fn brightness_zero_blanks_every_entry_and_survives_drawing() {
+        let mut fb = TestBuffer::new();
+        fb.set_brightness(0);
+        assert_eq!(fb.oe_window(), 0);
+        assert_eq!(fb.brightness(), 0);
+
+        for row in &fb.rows {
+            for p in 0..TEST_PLANES {
+                for entry in &row.planes[p].data {
+                    assert_eq!(entry.0 & LATCHED_OE_BIT, OE_BLANK);
+                }
+            }
+        }
+
+        fb.set_oe_window(9);
+        let windowed = fb;
+        fb.set_pixel(Point::new(0, 0), Color::RED);
+        fb.erase();
+
+        for (slot, row) in fb.rows.iter().enumerate() {
+            for p in 0..TEST_PLANES {
+                for col in 0..TEST_COLS {
+                    let idx = map_index(col);
+                    assert_eq!(
+                        row.planes[p].data[idx].0 & LATCHED_OE_BIT,
+                        windowed.rows[slot].planes[p].data[idx].0 & LATCHED_OE_BIT,
+                        "window lost at slot {slot} plane {p} col {col}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The template path (`format()`) and the runtime pass (`set_oe_window()`)
+    /// must produce byte-identical buffers.
+    #[test]
+    fn format_window_matches_runtime_pass() {
+        for on_clocks in [0usize, 1, TEST_COLS / 4, TEST_COLS] {
+            let mut runtime = TestBuffer::new();
+            runtime.set_oe_window(on_clocks);
+
+            let mut via_format = TestBuffer::new();
+            via_format.oe_window = on_clocks as u32;
+            via_format.format();
+
+            assert_eq!(
+                via_format.rows, runtime.rows,
+                "format() and set_oe_window() disagree at window {on_clocks}"
+            );
+
+            // Re-running format() must be idempotent too.
+            via_format.format();
+            assert_eq!(via_format.rows, runtime.rows);
+        }
+    }
+
+    /// The trait mirrors the inherent API and reports the row width.
+    #[test]
+    fn brightness_control_trait_matches_inherent_api() {
+        assert_eq!(<TestBuffer as BrightnessControl>::OE_WINDOW_MAX, TEST_COLS);
+
+        let mut via_trait = TestBuffer::new();
+        BrightnessControl::set_brightness(&mut via_trait, 100);
+
+        let mut inherent = TestBuffer::new();
+        inherent.set_brightness(100);
+
+        assert_eq!(via_trait.rows, inherent.rows);
+        assert_eq!(
+            BrightnessControl::oe_window(&via_trait),
+            inherent.oe_window()
         );
     }
 }
