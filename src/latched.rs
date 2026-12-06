@@ -187,7 +187,7 @@ use core::convert::Infallible;
 use super::Color;
 use crate::{
     brightness_to_window, map_row_index, slot_addresses, window_to_brightness, BcmLenReps,
-    BrightnessControl, FrameBuffer, FrameBufferOperations, MutableFrameBuffer,
+    BrightnessControl, FrameBuffer, FrameBufferOperations, MutableFrameBuffer, OeWindow,
     BCM_SEQUENCE_CAPACITY, INTER_ROW_BLANK,
 };
 use bitfield::bitfield;
@@ -368,25 +368,37 @@ const fn make_addr_table() -> [[Address; 4]; 32] {
 
 const ADDR_TABLE: [[Address; 4]; 32] = make_addr_table();
 
-/// The `[start, end)` window lit for an `on_clocks`-wide request.
+/// Usable on-time of a pixel row in this layout, in pixel clocks.
+///
+/// The latch rides in the pixel stream as the final entry and is always
+/// blanked, so the span stops short of `COLS` (one column plus the `lead-blank-*`
+/// and `trail-blank-*` delays). Every plane shares it, so it is also
+/// `OE_WINDOW_FULL`.
+#[inline]
+const fn span<const COLS: usize>() -> usize {
+    let (lo, hi) = crate::oe_span(COLS, true, true, true);
+    hi - lo
+}
+
+/// The `[start, end)` window lit for a given `OE` setting.
 ///
 /// The latch travels in the trailing address bytes, but this layout still
 /// reserves the final pixel column (matching the template), so the span stops
 /// one column short of `COLS`. The window is clamped to that span and centred
-/// in it; `on_clocks >= COLS` yields the full-brightness span.
+/// in it; `OE_WINDOW_FULL` yields the full-brightness span.
 #[inline]
-const fn oe_window<const COLS: usize>(on_clocks: usize) -> (usize, usize) {
+const fn oe_window<const COLS: usize>(setting: crate::OeWindow) -> (usize, usize) {
     let (lo, hi) = crate::oe_span(COLS, true, true, true);
-    crate::oe_window_range(lo, hi, on_clocks)
+    crate::oe_window_range(lo, hi, crate::oe_window_width(setting, hi - lo, hi - lo))
 }
 
 /// Pre-computed data template for a row with the given number of columns, with
-/// the runtime `OE` window folded in (`on_clocks >= COLS` = full brightness).
+/// the runtime `OE` window folded in (`OE_WINDOW_FULL` = full brightness).
 #[allow(clippy::absurd_extreme_comparisons)]
-const fn make_data_template<const COLS: usize>(on_clocks: usize) -> [Entry; COLS] {
+const fn make_data_template<const COLS: usize>(setting: crate::OeWindow) -> [Entry; COLS] {
     let mut data = [Entry::new(); COLS];
     // Hoisted out of the loop: the window is constant for the whole row.
-    let (start, end) = oe_window::<COLS>(on_clocks);
+    let (start, end) = oe_window::<COLS>(setting);
     let mut i = 0;
     while i < COLS {
         let mapped_i = map_index(i);
@@ -410,7 +422,7 @@ impl<const COLS: usize> Row<COLS> {
     }
 
     #[inline]
-    pub const fn format(&mut self, addr: u8, on_clocks: usize) {
+    pub const fn format(&mut self, addr: u8, setting: crate::OeWindow) {
         let src_addr = ADDR_TABLE[addr as usize];
         let mut i = 0;
         while i < 4 {
@@ -418,7 +430,7 @@ impl<const COLS: usize> Row<COLS> {
             i += 1;
         }
 
-        let data_template = make_data_template::<COLS>(on_clocks);
+        let data_template = make_data_template::<COLS>(setting);
         let mut i = 0;
         while i < COLS {
             self.data[i] = data_template[i];
@@ -462,11 +474,11 @@ impl<const COLS: usize> Row<COLS> {
     /// Rewrites only the `OE` bit of this row's pixel entries.
     ///
     /// Colour bits, the address bytes and the inter-row gap are untouched.
-    /// `on_clocks >= COLS` restores the full-brightness template.
+    /// `OE_WINDOW_FULL` restores the full-brightness template.
     #[inline]
-    const fn apply_oe_window(&mut self, on_clocks: usize) {
+    const fn apply_oe_window(&mut self, setting: crate::OeWindow) {
         // Hoisted out of the loop: the window is constant for the whole row.
-        let (start, end) = oe_window::<COLS>(on_clocks);
+        let (start, end) = oe_window::<COLS>(setting);
         let mut i = 0;
         while i < COLS {
             self.data[map_index(i)].set_oe_active(i >= start && i < end);
@@ -495,11 +507,11 @@ impl<const ROWS: usize, const COLS: usize, const NROWS: usize> Frame<ROWS, COLS,
     }
 
     #[inline]
-    pub const fn format(&mut self, on_clocks: usize) {
+    pub const fn format(&mut self, setting: crate::OeWindow) {
         let mut slot = 0;
         while slot < NROWS {
             let (_, addr) = slot_addresses::<NROWS>(slot);
-            self.rows[slot].format(addr, on_clocks);
+            self.rows[slot].format(addr, setting);
             slot += 1;
         }
     }
@@ -514,10 +526,10 @@ impl<const ROWS: usize, const COLS: usize, const NROWS: usize> Frame<ROWS, COLS,
 
     /// Applies the runtime `OE` window to every row of this frame.
     #[inline]
-    const fn apply_oe_window(&mut self, on_clocks: usize) {
+    const fn apply_oe_window(&mut self, setting: crate::OeWindow) {
         let mut slot = 0;
         while slot < NROWS {
-            self.rows[slot].apply_oe_window(on_clocks);
+            self.rows[slot].apply_oe_window(setting);
             slot += 1;
         }
     }
@@ -581,10 +593,9 @@ pub struct DmaFrameBuffer<
     const FRAME_COUNT: usize,
 > {
     frames: [Frame<ROWS, COLS, NROWS>; FRAME_COUNT],
-    /// Number of pixel-clock cycles per scan row that `OE` is driven active.
-    /// `COLS` (the initial value) means "no windowing" — exactly the
-    /// full-brightness template. See [`BrightnessControl`].
-    oe_window: u32,
+    /// Runtime `OE` window: raw clocks or a normalized level (the initial value,
+    /// full brightness). Reused by `format()` so re-initialising keeps it.
+    oe: OeWindow,
 }
 
 impl<
@@ -654,7 +665,7 @@ impl<
         );
         let mut fb = Self {
             frames: [Frame::new(); FRAME_COUNT],
-            oe_window: COLS as u32,
+            oe: OeWindow::Level(255),
         };
         fb.format();
         fb
@@ -693,33 +704,27 @@ impl<
     /// // framebuffer.format(); // Not needed - new() already calls this
     /// ```
     pub const fn format(&mut self) {
-        let on_clocks = self.oe_window as usize;
+        let setting = self.oe;
         let mut i = 0;
         while i < FRAME_COUNT {
-            self.frames[i].format(on_clocks);
+            self.frames[i].format(setting);
             i += 1;
         }
     }
 
-    /// Sets the `OE` window: how many pixel-clock cycles of each scan row the
-    /// LEDs are lit.
+    /// Sets the `OE` window in pixel clocks, measured out of
+    /// [`Self::OE_WINDOW_FULL`]: `0` = dark, `1` = dimmest, `OE_WINDOW_FULL` =
+    /// full brightness.
     ///
-    /// Only the `OE` bit of every pixel entry is rewritten — colour bits, the
-    /// four address bytes, the blanking delays and the inter-row gap are all
-    /// preserved, and drawing or erasing afterwards leaves the window in
-    /// place. Every threshold frame receives the same window, so the BCM
-    /// levels are unchanged and brightness scales linearly.
+    /// Only the `OE` bit of every pixel entry is rewritten — colour bits, row
+    /// addresses, the blanking delays, the inter-row gap and any tail word are
+    /// all preserved, and drawing or erasing afterwards leaves the window in
+    /// place. The window is scaled into each plane, so every bit-plane is dimmed
+    /// by the same fraction and colour balance is preserved.
     ///
-    /// Values above `COLS` are clamped to it, and `COLS` reproduces the
-    /// full-brightness template bit for bit. The call is absolute and
-    /// idempotent: applying the same window twice is free.
-    ///
-    /// # Cost
-    ///
-    /// The threshold layouts store `2^BITS - 1` full frames, so a change costs
-    /// `FRAME_COUNT × NROWS × COLS` entry updates — fine for occasional
-    /// day/night switching, but these layouts are deprecated and not the right
-    /// choice for animated fades.
+    /// Values above [`Self::OE_WINDOW_FULL`] are clamped to it, and
+    /// `OE_WINDOW_FULL` reproduces the full-brightness template bit for bit. The
+    /// call is absolute and idempotent: applying the same window twice is free.
     ///
     /// # Concurrency
     ///
@@ -728,38 +733,66 @@ impl<
     /// double-buffered pair, then swap. See [`BrightnessControl`].
     #[inline]
     pub fn set_oe_window(&mut self, on_clocks: usize) {
-        let on_clocks = if on_clocks > COLS { COLS } else { on_clocks };
-        if self.oe_window as usize == on_clocks {
-            return;
-        }
-        self.oe_window = on_clocks as u32;
-
-        for frame in &mut self.frames {
-            frame.apply_oe_window(on_clocks);
-        }
+        let full = span::<COLS>();
+        let on_clocks = if on_clocks > full { full } else { on_clocks };
+        self.set_setting(OeWindow::Clocks(on_clocks as u32));
     }
 
-    /// Number of pixel-clock cycles per scan row that `OE` is currently active.
+    /// Raw `OE` window currently in effect, in pixel clocks.
     #[must_use]
     #[inline]
     pub const fn oe_window(&self) -> usize {
-        self.oe_window as usize
+        match self.oe {
+            OeWindow::Clocks(on_clocks) => on_clocks as usize,
+            OeWindow::Level(level) => brightness_to_window(level, span::<COLS>()),
+        }
     }
 
-    /// Sets an 8-bit brightness level: `0` = dark, `255` = full brightness.
+    /// Window, in pixel clocks, at which the panel reaches full brightness.
     ///
-    /// Brightness is linear in duty cycle; see [`BrightnessControl`] for the
-    /// double-buffering contract and the gamma caveat.
+    /// Equal to [`BrightnessControl::OE_WINDOW_FULL`]; provided so the inherent
+    /// API is usable without importing the trait. Any `set_oe_window()` value at
+    /// or above it renders identically.
+    #[must_use]
+    #[inline]
+    pub const fn oe_window_full() -> usize {
+        span::<COLS>()
+    }
+
+    /// Sets the **normalized** brightness: `0` = dark, `255` = full.
+    ///
+    /// Each plane row lights `level`/255 of its usable on-time, so the whole
+    /// image is scaled by the same fraction: colour balance is preserved even
+    /// when the planes' active spans differ, and the full `0..=255` range stays
+    /// usable when `lead-blank-*` / `trail-blank-*` shrink the span below
+    /// `COLS`. Brightness is linear in duty cycle; see [`BrightnessControl`]
+    /// for the double-buffering contract and the gamma caveat.
     #[inline]
     pub fn set_brightness(&mut self, level: u8) {
-        self.set_oe_window(brightness_to_window(level, COLS));
+        self.set_setting(OeWindow::Level(level));
     }
 
-    /// Returns the 8-bit brightness level that reproduces the current window.
+    /// Normalized brightness level currently in effect.
     #[must_use]
     #[inline]
     pub const fn brightness(&self) -> u8 {
-        window_to_brightness(self.oe_window as usize, COLS)
+        match self.oe {
+            OeWindow::Level(level) => level,
+            OeWindow::Clocks(on_clocks) => window_to_brightness(on_clocks as usize, span::<COLS>()),
+        }
+    }
+
+    /// Stores `setting` and repaints the `OE` bits of every plane row.
+    #[inline]
+    fn set_setting(&mut self, setting: OeWindow) {
+        if self.oe == setting {
+            return;
+        }
+        self.oe = setting;
+
+        for frame in &mut self.frames {
+            frame.apply_oe_window(setting);
+        }
     }
 
     /// Erase pixel colors while preserving control bits.
@@ -919,8 +952,9 @@ impl<
             .field("frame_count", &self.frames.len())
             .field("frame_size", &core::mem::size_of_val(&self.frames[0]))
             .field("brightness_step", &&brightness_step)
-            .field("oe_window", &self.oe_window)
-            .finish()
+            .field("oe_window", &self.oe_window())
+            .field("brightness", &self.brightness())
+            .finish_non_exhaustive()
     }
 }
 
@@ -951,7 +985,8 @@ impl<
             core::mem::size_of_val(&self.frames[0])
         );
         defmt::write!(f, " brightness_step: {}", brightness_step);
-        defmt::write!(f, " oe_window: {}", self.oe_window);
+        defmt::write!(f, " oe_window: {}", self.oe_window());
+        defmt::write!(f, " brightness: {}", self.brightness());
     }
 }
 
@@ -1016,7 +1051,7 @@ impl<
         const FRAME_COUNT: usize,
     > BrightnessControl for DmaFrameBuffer<ROWS, COLS, NROWS, BITS, FRAME_COUNT>
 {
-    const OE_WINDOW_MAX: usize = COLS;
+    const OE_WINDOW_FULL: usize = span::<COLS>();
 
     #[inline]
     fn oe_window(&self) -> usize {
@@ -1026,6 +1061,16 @@ impl<
     #[inline]
     fn set_oe_window(&mut self, on_clocks: usize) {
         DmaFrameBuffer::<ROWS, COLS, NROWS, BITS, FRAME_COUNT>::set_oe_window(self, on_clocks);
+    }
+
+    #[inline]
+    fn brightness(&self) -> u8 {
+        DmaFrameBuffer::<ROWS, COLS, NROWS, BITS, FRAME_COUNT>::brightness(self)
+    }
+
+    #[inline]
+    fn set_brightness(&mut self, level: u8) {
+        DmaFrameBuffer::<ROWS, COLS, NROWS, BITS, FRAME_COUNT>::set_brightness(self, level);
     }
 }
 
@@ -1182,7 +1227,7 @@ mod tests {
         let mut row: Row<TEST_COLS> = Row::new();
         let test_addr = 5;
 
-        row.format(test_addr, TEST_COLS);
+        row.format(test_addr, crate::OeWindow::Level(255));
 
         // Check address words configuration
         for addr in &row.address {
@@ -1254,7 +1299,7 @@ mod tests {
     fn test_frame_format() {
         let mut frame: Frame<TEST_ROWS, TEST_COLS, TEST_NROWS> = Frame::new();
 
-        frame.format(TEST_COLS);
+        frame.format(crate::OeWindow::Level(255));
 
         for (slot, row) in frame.rows.iter().enumerate() {
             // Check that each row was formatted with its address
@@ -1392,7 +1437,7 @@ mod tests {
     fn test_dma_framebuffer_format() {
         let mut fb = TestFrameBuffer {
             frames: [Frame::new(); TEST_FRAME_COUNT],
-            oe_window: TEST_COLS as u32,
+            oe: crate::OeWindow::Level(255),
         };
         fb.format();
 
@@ -1748,11 +1793,35 @@ mod tests {
         assert_frames_eq(&fb, &reference);
 
         fb.set_oe_window(usize::MAX);
-        assert_eq!(fb.oe_window(), TEST_COLS);
+        assert_eq!(fb.oe_window(), span::<TEST_COLS>());
 
         fb.set_brightness(255);
         assert_eq!(fb.brightness(), 255);
         assert_frames_eq(&fb, &reference);
+    }
+
+    /// `OE_WINDOW_FULL` is the full-brightness point, and because every plane
+    /// shares one span the duty is exactly `request / OE_WINDOW_FULL`.
+    #[test]
+    fn oe_window_full_is_the_template() {
+        let full = span::<TEST_COLS>();
+        assert_eq!(<TestFrameBuffer as BrightnessControl>::OE_WINDOW_FULL, full);
+        assert_eq!(TestFrameBuffer::oe_window_full(), full);
+
+        let reference = TestFrameBuffer::new();
+        let mut fb = TestFrameBuffer::new();
+
+        fb.set_oe_window(full);
+        assert_frames_eq(&fb, &reference);
+
+        fb.set_oe_window(usize::MAX);
+        assert_eq!(fb.oe_window(), full);
+        assert_frames_eq(&fb, &reference);
+
+        // One clock less is a real dim, not a no-op.
+        fb.set_oe_window(full - 1);
+        assert_eq!(fb.oe_window(), full - 1);
+        assert_ne!(fb.frames[0].rows[0], reference.frames[0].rows[0]);
     }
 
     /// Every frame row lights `min(w, span)` clocks; address bytes are intact.
@@ -1761,16 +1830,28 @@ mod tests {
         let mut fb = TestFrameBuffer::new();
         let (lo, hi) = crate::oe_span(TEST_COLS, true, true, true);
 
-        for on_clocks in [0usize, 1, 2, TEST_COLS / 2, TEST_COLS - 1, TEST_COLS] {
-            fb.set_oe_window(on_clocks);
-            let expected = on_clocks.min(hi - lo);
+        for setting in [
+            OeWindow::Clocks(0),
+            OeWindow::Clocks(1),
+            OeWindow::Clocks((TEST_COLS / 2) as u32),
+            OeWindow::Clocks(TEST_COLS as u32),
+            OeWindow::Level(0),
+            OeWindow::Level(1),
+            OeWindow::Level(128),
+            OeWindow::Level(255),
+        ] {
+            match setting {
+                OeWindow::Clocks(on_clocks) => fb.set_oe_window(on_clocks as usize),
+                OeWindow::Level(level) => fb.set_brightness(level),
+            }
+            let expected = crate::oe_window_width(setting, hi - lo, hi - lo);
 
             for (frame_idx, frame) in fb.frames.iter().enumerate() {
                 for (slot, row) in frame.rows.iter().enumerate() {
                     let mut active = 0;
                     for col in 0..TEST_COLS {
                         let entry = &row.data[map_index(col)];
-                        let (start, end) = oe_window::<TEST_COLS>(on_clocks);
+                        let (start, end) = oe_window::<TEST_COLS>(setting);
                         let want = if col >= start && col < end {
                             OE_ACTIVE
                         } else {
@@ -1779,7 +1860,7 @@ mod tests {
                         assert_eq!(
                             entry.0 & LATCHED_OE_BIT,
                             want,
-                            "frame {frame_idx} slot {slot} col {col} window {on_clocks}"
+                            "frame {frame_idx} slot {slot} col {col} {setting:?}"
                         );
                         if entry.0 & LATCHED_OE_BIT == OE_ACTIVE {
                             active += 1;
@@ -1787,7 +1868,7 @@ mod tests {
                     }
                     assert_eq!(
                         active, expected,
-                        "frame {frame_idx} slot {slot} window {on_clocks}"
+                        "frame {frame_idx} slot {slot} {setting:?}"
                     );
 
                     // Address bytes (which carry the latch) are untouched.
@@ -1887,12 +1968,24 @@ mod tests {
     /// must produce byte-identical buffers.
     #[test]
     fn format_window_matches_runtime_pass() {
-        for on_clocks in [0usize, 1, TEST_COLS / 4, TEST_COLS] {
+        for setting in [
+            OeWindow::Clocks(0),
+            OeWindow::Clocks(1),
+            OeWindow::Clocks((TEST_COLS / 2) as u32),
+            OeWindow::Clocks(TEST_COLS as u32),
+            OeWindow::Level(0),
+            OeWindow::Level(1),
+            OeWindow::Level(128),
+            OeWindow::Level(255),
+        ] {
             let mut runtime = TestFrameBuffer::new();
-            runtime.set_oe_window(on_clocks);
+            match setting {
+                OeWindow::Clocks(on_clocks) => runtime.set_oe_window(on_clocks as usize),
+                OeWindow::Level(level) => runtime.set_brightness(level),
+            }
 
             let mut via_format = TestFrameBuffer::new();
-            via_format.oe_window = on_clocks as u32;
+            via_format.oe = setting;
             via_format.format();
 
             assert_frames_eq(&via_format, &runtime);
@@ -1903,15 +1996,38 @@ mod tests {
         }
     }
 
+    /// The getters report whichever control was used last.
+    #[test]
+    fn getters_report_both_modes() {
+        let mut fb = TestFrameBuffer::new();
+        let span = crate::oe_span(TEST_COLS, true, true, true).1
+            - crate::oe_span(TEST_COLS, true, true, true).0;
+
+        fb.set_brightness(77);
+        assert_eq!(fb.brightness(), 77);
+        assert_eq!(fb.oe_window(), brightness_to_window(77, span));
+
+        fb.set_oe_window(9);
+        assert_eq!(fb.oe_window(), 9);
+        assert_eq!(fb.brightness(), window_to_brightness(9, span));
+
+        // Full brightness round-trips exactly.
+        fb.set_brightness(255);
+        assert_eq!(fb.brightness(), 255);
+        assert_eq!(fb.oe_window(), span);
+    }
+
     /// The trait mirrors the inherent API and reports the row width.
     #[test]
     fn brightness_control_trait_matches_inherent_api() {
         assert_eq!(
-            <TestFrameBuffer as BrightnessControl>::OE_WINDOW_MAX,
-            TEST_COLS
+            <TestFrameBuffer as BrightnessControl>::OE_WINDOW_FULL,
+            span::<TEST_COLS>()
         );
 
         let mut via_trait = TestFrameBuffer::new();
+        BrightnessControl::set_oe_window(&mut via_trait, 11);
+        assert_eq!(BrightnessControl::oe_window(&via_trait), 11);
         BrightnessControl::set_brightness(&mut via_trait, 100);
 
         let mut inherent = TestFrameBuffer::new();
@@ -2194,7 +2310,7 @@ mod tests {
     #[test]
     fn test_row_clear_colors() {
         let mut row: Row<TEST_COLS> = Row::new();
-        row.format(5, TEST_COLS);
+        row.format(5, crate::OeWindow::Level(255));
 
         // Set some colors
         row.set_color0(0, true, false, true);
@@ -2267,7 +2383,7 @@ mod tests {
     #[test]
     fn test_make_data_template_function() {
         // Test the make_data_template function directly to ensure code coverage
-        let template = make_data_template::<TEST_COLS>(TEST_COLS);
+        let template = make_data_template::<TEST_COLS>(crate::OeWindow::Level(255));
 
         // Verify basic properties
         assert_eq!(template.len(), TEST_COLS);
@@ -2287,7 +2403,7 @@ mod tests {
         assert_eq!(oe_blank_count, blank_count);
 
         // Test with a small template size to verify edge cases
-        let small_template = make_data_template::<4>(4);
+        let small_template = make_data_template::<4>(crate::OeWindow::Level(255));
         assert_eq!(small_template.len(), 4);
 
         let small_active = 4_usize.saturating_sub(LEAD_BLANK_DELAY + TRAIL_BLANK_DELAY + 1);
@@ -2302,7 +2418,7 @@ mod tests {
         // because the mapping function assumes at least 4 columns for proper mapping
         #[cfg(not(feature = "esp32-ordering"))]
         {
-            let single_template = make_data_template::<1>(1);
+            let single_template = make_data_template::<1>(crate::OeWindow::Level(255));
             assert_eq!(single_template.len(), 1);
             assert_eq!(single_template[0].output_enable(), !oe_active);
             assert_eq!(single_template[0].latch(), false);
@@ -2477,7 +2593,7 @@ mod tests {
     #[test]
     fn test_blanking_delay() {
         let mut row: Row<TEST_COLS> = Row::new();
-        row.format(5, TEST_COLS);
+        row.format(5, crate::OeWindow::Level(255));
 
         let oe_active = !cfg!(feature = "invert-oe");
 

@@ -83,7 +83,7 @@ pub(crate) use crate::pinmap::PINMAP;
 pub(crate) use crate::pinmap::{
     ADDR_SHIFT, COLOR0_MASK, COLOR0_SHIFT, COLOR1_MASK, COLOR1_SHIFT, COLOR_MASK, LATCH_BIT, OE_BIT,
 };
-pub(crate) use crate::{oe_span, oe_window_range, INTER_ROW_BLANK};
+pub(crate) use crate::{oe_span, oe_window_range, oe_window_width, OeWindow, INTER_ROW_BLANK};
 
 // The OE *level* constants stay local: their default polarity differs between
 // this module (standard active-low) and the deprecated `plain` module
@@ -124,33 +124,39 @@ pub(crate) const fn oe_span_16<const COLS: usize>() -> (usize, usize) {
     oe_span(COLS, true, true, true)
 }
 
-/// The `[start, end)` window actually lit for an `on_clocks`-wide request.
+/// The `[start, end)` window lit for a 16-bit plain pixel row.
 ///
-/// Clamped to the span above and centred in it, so it can never reach the
-/// blanked columns. `on_clocks >= COLS` yields the full-brightness span.
-///
-/// This is the single primitive both the template builder and the runtime
-/// `set_oe_window()` pass work from, so the two can never disagree.
+/// The latch rides in the pixel stream as the final entry and is always
+/// blanked, so the span stops one column short of `COLS`.
+/// [`OeWindow::Level`] is scaled against that span.
 #[inline]
-pub(crate) const fn oe_window_16<const COLS: usize>(on_clocks: usize) -> (usize, usize) {
+pub(crate) const fn oe_window_16<const COLS: usize>(setting: OeWindow) -> (usize, usize) {
     let (lo, hi) = oe_span_16::<COLS>();
-    oe_window_range(lo, hi, on_clocks)
+    // Every plane shares this span, so it is also `OE_WINDOW_FULL`.
+    oe_window_range(lo, hi, oe_window_width(setting, hi - lo, hi - lo))
+}
+
+/// Usable on-time of a 16-bit plain pixel row, in pixel clocks.
+#[inline]
+pub(crate) const fn span_16<const COLS: usize>() -> usize {
+    let (lo, hi) = oe_span_16::<COLS>();
+    hi - lo
 }
 
 /// Builds the per-row pixel template with trail blank, active pixels, lead
 /// blank, the runtime `OE` window and the latch embedded within the COLS
 /// entries.
 ///
-/// `on_clocks >= COLS` builds the full-brightness template.
+/// [`OeWindow::Level(255)`] builds the full-brightness template.
 #[allow(clippy::absurd_extreme_comparisons)]
 #[inline]
 pub(crate) const fn make_data_template<const COLS: usize>(
     addr: u8,
-    on_clocks: usize,
+    setting: OeWindow,
 ) -> [Entry; COLS] {
     let mut data = [Entry::new(); COLS];
     // Hoisted out of the loop: the window is constant for the whole row.
-    let (start, end) = oe_window_16::<COLS>(on_clocks);
+    let (start, end) = oe_window_16::<COLS>(setting);
     let mut i = 0;
 
     while i < COLS {

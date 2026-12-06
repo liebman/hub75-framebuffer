@@ -54,8 +54,8 @@ use crate::{BcmLenReps, FrameBuffer, BCM_SEQUENCE_CAPACITY};
 #[cfg(feature = "tail-closes-latch")]
 use super::ADDR_MASK;
 use super::{
-    make_data_template, map_index, oe_window_16, Entry, ADDR_SHIFT, COLOR_MASK, INTER_ROW_BLANK,
-    OE_BLANK,
+    make_data_template, map_index, oe_window_16, span_16, Entry, OeWindow, ADDR_SHIFT, COLOR_MASK,
+    INTER_ROW_BLANK, OE_BLANK,
 };
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -92,15 +92,15 @@ impl<const COLS: usize> Row<COLS> {
     /// pixel stream template.
     #[inline]
     pub const fn format(&mut self, prev_addr: u8) {
-        self.format_with_window(prev_addr, COLS);
+        self.format_with_window(prev_addr, OeWindow::Level(255));
     }
 
     /// Formats this row and folds the runtime `OE` window into the same pass.
     ///
-    /// `on_clocks >= COLS` reproduces [`Self::format`] exactly.
+    /// [`OeWindow::Level(255)`] reproduces [`Self::format`] exactly.
     #[inline]
-    pub(crate) const fn format_with_window(&mut self, prev_addr: u8, on_clocks: usize) {
-        let template = make_data_template::<COLS>(prev_addr, on_clocks);
+    pub(crate) const fn format_with_window(&mut self, prev_addr: u8, setting: OeWindow) {
+        let template = make_data_template::<COLS>(prev_addr, setting);
         let mut i = 0;
         while i < COLS {
             self.data[i] = template[i];
@@ -120,11 +120,11 @@ impl<const COLS: usize> Row<COLS> {
     /// Rewrites only the `OE` bit of this row's pixel entries.
     ///
     /// Colour, address and latch bits and the inter-row gap are untouched.
-    /// `on_clocks >= COLS` restores the full-brightness template.
+    /// [`OeWindow::Level(255)`] restores the full-brightness template.
     #[inline]
-    const fn apply_oe_window(&mut self, on_clocks: usize) {
+    const fn apply_oe_window(&mut self, setting: OeWindow) {
         // Hoisted out of the loop: the window is constant for the whole row.
-        let (start, end) = oe_window_16::<COLS>(on_clocks);
+        let (start, end) = oe_window_16::<COLS>(setting);
         let mut i = 0;
         while i < COLS {
             self.data[map_index(i)].set_oe_active(i >= start && i < end);
@@ -206,10 +206,9 @@ const fn bcm_sequence<const NROWS: usize, const COLS: usize, const PLANES: usize
 #[repr(C, align(4))]
 pub struct DmaFrameBuffer<const NROWS: usize, const COLS: usize, const PLANES: usize> {
     pub(crate) planes: [PlaneData<NROWS, COLS>; PLANES],
-    /// Number of pixel-clock cycles per scan row that `OE` is driven active.
-    /// `COLS` (the initial value) means "no windowing" — exactly the
-    /// full-brightness template. See [`BrightnessControl`].
-    pub(crate) oe_window: u32,
+    /// Runtime `OE` window: raw clocks or a normalized level (the initial value,
+    /// full brightness). Reused by `format()` so re-initialising keeps it.
+    pub(crate) oe: OeWindow,
 }
 
 impl<const NROWS: usize, const COLS: usize, const PLANES: usize>
@@ -245,7 +244,7 @@ impl<const NROWS: usize, const COLS: usize, const PLANES: usize>
         );
         let mut instance = Self {
             planes: [PlaneData::new(); PLANES],
-            oe_window: COLS as u32,
+            oe: OeWindow::Level(255),
         };
         instance.format();
         instance
@@ -271,13 +270,13 @@ impl<const NROWS: usize, const COLS: usize, const PLANES: usize>
     /// Re-initialising therefore never resets the brightness to full.
     #[inline]
     pub const fn format(&mut self) {
-        let on_clocks = self.oe_window as usize;
+        let setting = self.oe;
         let mut p = 0;
         while p < PLANES {
             let mut slot = 0;
             while slot < NROWS {
                 let (prev_addr, _) = slot_addresses::<NROWS>(slot);
-                self.planes[p].rows[slot].format_with_window(prev_addr, on_clocks);
+                self.planes[p].rows[slot].format_with_window(prev_addr, setting);
                 slot += 1;
             }
             #[cfg(feature = "tail-closes-latch")]
@@ -289,18 +288,19 @@ impl<const NROWS: usize, const COLS: usize, const PLANES: usize>
         }
     }
 
-    /// Sets the `OE` window: how many pixel-clock cycles of each scan row the
-    /// LEDs are lit.
+    /// Sets the `OE` window in pixel clocks, measured out of
+    /// [`Self::OE_WINDOW_FULL`]: `0` = dark, `1` = dimmest, `OE_WINDOW_FULL` =
+    /// full brightness.
     ///
     /// Only the `OE` bit of every pixel entry is rewritten — colour, address
     /// and latch bits, the blanking delays, the inter-row gap and the tail word
     /// are all preserved, and drawing or erasing afterwards leaves the window
-    /// in place. Every bit-plane receives the same window, so the BCM weights
-    /// (and therefore colour depth and colour balance) are unchanged.
+    /// in place. The window is scaled into each plane, so every bit-plane is
+    /// dimmed by the same fraction and colour balance is preserved.
     ///
-    /// Values above `COLS` are clamped to it, and `COLS` reproduces the
-    /// full-brightness template bit for bit. The call is absolute and
-    /// idempotent: applying the same window twice is free.
+    /// Values above [`Self::OE_WINDOW_FULL`] are clamped to it, and
+    /// `OE_WINDOW_FULL` reproduces the full-brightness template bit for bit. The
+    /// call is absolute and idempotent: applying the same window twice is free.
     ///
     /// # Concurrency
     ///
@@ -309,40 +309,69 @@ impl<const NROWS: usize, const COLS: usize, const PLANES: usize>
     /// double-buffered pair, then swap. See [`BrightnessControl`].
     #[inline]
     pub fn set_oe_window(&mut self, on_clocks: usize) {
-        let on_clocks = if on_clocks > COLS { COLS } else { on_clocks };
-        if self.oe_window as usize == on_clocks {
-            return;
-        }
-        self.oe_window = on_clocks as u32;
+        let full = span_16::<COLS>();
+        let on_clocks = if on_clocks > full { full } else { on_clocks };
+        self.set_setting(OeWindow::Clocks(on_clocks as u32));
+    }
 
-        for plane in &mut self.planes {
-            for row in &mut plane.rows {
-                row.apply_oe_window(on_clocks);
+    /// Raw `OE` window currently in effect, in pixel clocks.
+    #[must_use]
+    #[inline]
+    pub const fn oe_window(&self) -> usize {
+        match self.oe {
+            OeWindow::Clocks(on_clocks) => on_clocks as usize,
+            OeWindow::Level(level) => brightness_to_window(level, span_16::<COLS>()),
+        }
+    }
+
+    /// Window, in pixel clocks, at which the panel reaches full brightness.
+    ///
+    /// Equal to [`BrightnessControl::OE_WINDOW_FULL`]; provided so the inherent
+    /// API is usable without importing the trait. Any `set_oe_window()` value at
+    /// or above it renders identically.
+    #[must_use]
+    #[inline]
+    pub const fn oe_window_full() -> usize {
+        span_16::<COLS>()
+    }
+
+    /// Sets the **normalized** brightness: `0` = dark, `255` = full.
+    ///
+    /// Each plane row lights `level`/255 of its usable on-time, so the whole
+    /// image is scaled by the same fraction and the full `0..=255` range stays
+    /// usable when `lead-blank-*` / `trail-blank-*` shrink the span below
+    /// `COLS`. Brightness is linear in duty cycle; see [`BrightnessControl`]
+    /// for the double-buffering contract and the gamma caveat.
+    #[inline]
+    pub fn set_brightness(&mut self, level: u8) {
+        self.set_setting(OeWindow::Level(level));
+    }
+
+    /// Normalized brightness level currently in effect.
+    #[must_use]
+    #[inline]
+    pub const fn brightness(&self) -> u8 {
+        match self.oe {
+            OeWindow::Level(level) => level,
+            OeWindow::Clocks(on_clocks) => {
+                window_to_brightness(on_clocks as usize, span_16::<COLS>())
             }
         }
     }
 
-    /// Number of pixel-clock cycles per scan row that `OE` is currently active.
-    #[must_use]
+    /// Stores `setting` and repaints the `OE` bits of every plane row.
     #[inline]
-    pub const fn oe_window(&self) -> usize {
-        self.oe_window as usize
-    }
+    fn set_setting(&mut self, setting: OeWindow) {
+        if self.oe == setting {
+            return;
+        }
+        self.oe = setting;
 
-    /// Sets an 8-bit brightness level: `0` = dark, `255` = full brightness.
-    ///
-    /// Brightness is linear in duty cycle; see [`BrightnessControl`] for the
-    /// double-buffering contract and the gamma caveat.
-    #[inline]
-    pub fn set_brightness(&mut self, level: u8) {
-        self.set_oe_window(brightness_to_window(level, COLS));
-    }
-
-    /// Returns the 8-bit brightness level that reproduces the current window.
-    #[must_use]
-    #[inline]
-    pub const fn brightness(&self) -> u8 {
-        window_to_brightness(self.oe_window as usize, COLS)
+        for plane in &mut self.planes {
+            for row in &mut plane.rows {
+                row.apply_oe_window(setting);
+            }
+        }
     }
 
     /// Erase pixel colors while preserving row control data.
@@ -420,8 +449,9 @@ impl<const NROWS: usize, const COLS: usize, const PLANES: usize> core::fmt::Debu
             .field("size", &core::mem::size_of_val(&self.planes))
             .field("plane_count", &self.planes.len())
             .field("plane_size", &core::mem::size_of_val(&self.planes[0]))
-            .field("oe_window", &self.oe_window)
-            .finish()
+            .field("oe_window", &self.oe_window())
+            .field("brightness", &self.brightness())
+            .finish_non_exhaustive()
     }
 }
 
@@ -437,7 +467,8 @@ impl<const NROWS: usize, const COLS: usize, const PLANES: usize> defmt::Format
             " plane_size: {}",
             core::mem::size_of_val(&self.planes[0])
         );
-        defmt::write!(f, " oe_window: {}", self.oe_window);
+        defmt::write!(f, " oe_window: {}", self.oe_window());
+        defmt::write!(f, " brightness: {}", self.brightness());
     }
 }
 
@@ -483,7 +514,7 @@ impl<const NROWS: usize, const COLS: usize, const PLANES: usize> MutableFrameBuf
 impl<const NROWS: usize, const COLS: usize, const PLANES: usize> BrightnessControl
     for DmaFrameBuffer<NROWS, COLS, PLANES>
 {
-    const OE_WINDOW_MAX: usize = COLS;
+    const OE_WINDOW_FULL: usize = span_16::<COLS>();
 
     #[inline]
     fn oe_window(&self) -> usize {
@@ -493,6 +524,16 @@ impl<const NROWS: usize, const COLS: usize, const PLANES: usize> BrightnessContr
     #[inline]
     fn set_oe_window(&mut self, on_clocks: usize) {
         DmaFrameBuffer::<NROWS, COLS, PLANES>::set_oe_window(self, on_clocks);
+    }
+
+    #[inline]
+    fn brightness(&self) -> u8 {
+        DmaFrameBuffer::<NROWS, COLS, PLANES>::brightness(self)
+    }
+
+    #[inline]
+    fn set_brightness(&mut self, level: u8) {
+        DmaFrameBuffer::<NROWS, COLS, PLANES>::set_brightness(self, level);
     }
 }
 
@@ -986,9 +1027,9 @@ mod tests {
     // Runtime OE window (`set_oe_window` / `set_brightness`)
     // -----------------------------------------------------------------------
 
-    /// `OE` bit level expected at `col` for the given window.
-    fn expected_oe(col: usize, on_clocks: usize) -> u16 {
-        let (start, end) = oe_window_16::<TEST_COLS>(on_clocks);
+    /// `OE` bit level expected at `col` for `setting`.
+    fn expected_oe(col: usize, setting: OeWindow) -> u16 {
+        let (start, end) = oe_window_16::<TEST_COLS>(setting);
         if col >= start && col < end {
             OE_ACTIVE
         } else {
@@ -996,9 +1037,9 @@ mod tests {
         }
     }
 
-    /// Number of lit clocks in one plane row for the given window.
-    fn expected_active(on_clocks: usize) -> usize {
-        let (start, end) = oe_window_16::<TEST_COLS>(on_clocks);
+    /// Number of lit clocks in one plane row for `setting`.
+    fn expected_active(setting: OeWindow) -> usize {
+        let (start, end) = oe_window_16::<TEST_COLS>(setting);
         end - start
     }
 
@@ -1015,7 +1056,7 @@ mod tests {
             fb.planes, reference.planes,
             "clamped window must equal new()"
         );
-        assert_eq!(fb.oe_window(), TEST_COLS);
+        assert_eq!(fb.oe_window(), span_16::<TEST_COLS>());
 
         fb.set_brightness(255);
         assert_eq!(
@@ -1025,14 +1066,49 @@ mod tests {
         assert_eq!(fb.brightness(), 255);
     }
 
+    /// `OE_WINDOW_FULL` is the full-brightness point, and because every plane
+    /// shares one span the duty is exactly `request / OE_WINDOW_FULL`.
+    #[test]
+    fn oe_window_full_is_the_template() {
+        let full = span_16::<TEST_COLS>();
+        assert_eq!(<TestBuffer as BrightnessControl>::OE_WINDOW_FULL, full);
+        assert_eq!(TestBuffer::oe_window_full(), full);
+
+        let reference = TestBuffer::new();
+        let mut fb = TestBuffer::new();
+
+        fb.set_oe_window(full);
+        assert_eq!(fb.planes, reference.planes, "full window must equal new()");
+        fb.set_oe_window(usize::MAX);
+        assert_eq!(
+            fb.planes, reference.planes,
+            "clamped window must equal new()"
+        );
+        assert_eq!(fb.oe_window(), full);
+        fb.set_oe_window(full - 1);
+        assert_ne!(fb.planes, reference.planes, "one clock less must dim");
+    }
+
     /// Each plane row lights `min(w, span)` clocks, never the latch or blanks.
     #[test]
     fn oe_window_counts_active_clocks_per_plane() {
         let mut fb = TestBuffer::new();
 
-        for on_clocks in [0usize, 1, 2, TEST_COLS / 2, TEST_COLS - 1, TEST_COLS] {
-            fb.set_oe_window(on_clocks);
-            let expected = expected_active(on_clocks);
+        for setting in [
+            OeWindow::Clocks(0),
+            OeWindow::Clocks(1),
+            OeWindow::Clocks((TEST_COLS / 2) as u32),
+            OeWindow::Clocks(TEST_COLS as u32),
+            OeWindow::Level(0),
+            OeWindow::Level(1),
+            OeWindow::Level(128),
+            OeWindow::Level(255),
+        ] {
+            match setting {
+                OeWindow::Clocks(on_clocks) => fb.set_oe_window(on_clocks as usize),
+                OeWindow::Level(level) => fb.set_brightness(level),
+            }
+            let expected = expected_active(setting);
 
             for (plane_idx, plane) in fb.planes.iter().enumerate() {
                 for (slot, row) in plane.rows.iter().enumerate() {
@@ -1041,8 +1117,8 @@ mod tests {
                         let entry = row.data[map_index(col)];
                         assert_eq!(
                             entry.0 & OE_BIT,
-                            expected_oe(col, on_clocks),
-                            "plane {plane_idx} slot {slot} col {col} window {on_clocks}"
+                            expected_oe(col, setting),
+                            "plane {plane_idx} slot {slot} col {col} {setting:?}"
                         );
                         if entry.0 & OE_BIT == OE_ACTIVE {
                             active += 1;
@@ -1050,7 +1126,7 @@ mod tests {
                     }
                     assert_eq!(
                         active, expected,
-                        "plane {plane_idx} slot {slot} window {on_clocks}: \
+                        "plane {plane_idx} slot {slot} {setting:?}: \
                          {active} lit clocks, expected {expected}"
                     );
 
@@ -1071,22 +1147,34 @@ mod tests {
     fn oe_window_preserves_lead_and_trail_blank() {
         let mut fb = TestBuffer::new();
 
-        for on_clocks in [0usize, 1, TEST_COLS / 2, TEST_COLS] {
-            fb.set_oe_window(on_clocks);
+        for setting in [
+            OeWindow::Clocks(0),
+            OeWindow::Clocks(1),
+            OeWindow::Clocks((TEST_COLS / 2) as u32),
+            OeWindow::Clocks(TEST_COLS as u32),
+            OeWindow::Level(0),
+            OeWindow::Level(1),
+            OeWindow::Level(128),
+            OeWindow::Level(255),
+        ] {
+            match setting {
+                OeWindow::Clocks(on_clocks) => fb.set_oe_window(on_clocks as usize),
+                OeWindow::Level(level) => fb.set_brightness(level),
+            }
 
             for row in &fb.planes[0].rows {
                 for col in 0..TRAIL_BLANK_DELAY {
                     assert_eq!(
                         row.data[map_index(col)].0 & OE_BIT,
                         OE_BLANK,
-                        "col {col} must stay trail blank at window {on_clocks}"
+                        "col {col} must stay trail blank at {setting:?}"
                     );
                 }
                 for col in TEST_COLS - LEAD_BLANK_DELAY - 1..TEST_COLS {
                     assert_eq!(
                         row.data[map_index(col)].0 & OE_BIT,
                         OE_BLANK,
-                        "col {col} must stay lead blank at window {on_clocks}"
+                        "col {col} must stay lead blank at {setting:?}"
                     );
                 }
             }
@@ -1182,17 +1270,29 @@ mod tests {
     /// must produce byte-identical buffers.
     #[test]
     fn format_window_matches_runtime_pass() {
-        for on_clocks in [0usize, 1, TEST_COLS / 4, TEST_COLS] {
+        for setting in [
+            OeWindow::Clocks(0),
+            OeWindow::Clocks(1),
+            OeWindow::Clocks((TEST_COLS / 2) as u32),
+            OeWindow::Clocks(TEST_COLS as u32),
+            OeWindow::Level(0),
+            OeWindow::Level(1),
+            OeWindow::Level(128),
+            OeWindow::Level(255),
+        ] {
             let mut runtime = TestBuffer::new();
-            runtime.set_oe_window(on_clocks);
+            match setting {
+                OeWindow::Clocks(on_clocks) => runtime.set_oe_window(on_clocks as usize),
+                OeWindow::Level(level) => runtime.set_brightness(level),
+            }
 
             let mut via_format = TestBuffer::new();
-            via_format.oe_window = on_clocks as u32;
+            via_format.oe = setting;
             via_format.format();
 
             assert_eq!(
                 via_format.planes, runtime.planes,
-                "format() and set_oe_window() disagree at window {on_clocks}"
+                "format() and set_oe_window() disagree at {setting:?}"
             );
 
             // Re-running format() must be idempotent too.
@@ -1201,12 +1301,37 @@ mod tests {
         }
     }
 
+    /// The getters report whichever control was used last.
+    #[test]
+    fn getters_report_both_modes() {
+        let mut fb = TestBuffer::new();
+        let span = span_16::<TEST_COLS>();
+
+        fb.set_brightness(77);
+        assert_eq!(fb.brightness(), 77);
+        assert_eq!(fb.oe_window(), brightness_to_window(77, span));
+
+        fb.set_oe_window(9);
+        assert_eq!(fb.oe_window(), 9);
+        assert_eq!(fb.brightness(), window_to_brightness(9, span));
+
+        // Full brightness round-trips exactly.
+        fb.set_brightness(255);
+        assert_eq!(fb.brightness(), 255);
+        assert_eq!(fb.oe_window(), span);
+    }
+
     /// The trait mirrors the inherent API and reports the row width.
     #[test]
     fn brightness_control_trait_matches_inherent_api() {
-        assert_eq!(<TestBuffer as BrightnessControl>::OE_WINDOW_MAX, TEST_COLS);
+        assert_eq!(
+            <TestBuffer as BrightnessControl>::OE_WINDOW_FULL,
+            span_16::<TEST_COLS>()
+        );
 
         let mut via_trait = TestBuffer::new();
+        BrightnessControl::set_oe_window(&mut via_trait, 11);
+        assert_eq!(BrightnessControl::oe_window(&via_trait), 11);
         BrightnessControl::set_brightness(&mut via_trait, 100);
 
         let mut inherent = TestBuffer::new();
@@ -1214,8 +1339,13 @@ mod tests {
 
         assert_eq!(via_trait.planes, inherent.planes);
         assert_eq!(
-            BrightnessControl::oe_window(&via_trait),
-            inherent.oe_window()
+            BrightnessControl::brightness(&via_trait),
+            inherent.brightness()
         );
+
+        // The raw trait setter matches the inherent one too.
+        BrightnessControl::set_oe_window(&mut via_trait, 7);
+        inherent.set_oe_window(7);
+        assert_eq!(via_trait.planes, inherent.planes);
     }
 }

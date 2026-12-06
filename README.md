@@ -204,13 +204,24 @@ stored colours would collapse them to one or two.
 ```rust
 use hub75_framebuffer::BrightnessControl;
 
-fb.set_brightness(32);      // 8-bit level: 0 = dark, 255 = full
-fb.set_oe_window(8);        // ...or the window width in pixel clocks
+let full = Fb::OE_WINDOW_FULL;  // 63 on a 64-column panel, no blanking
+fb.set_oe_window(full / 2);     // ~50 % duty, in pixel clocks
+fb.set_brightness(128);         // ...or as an 8-bit level
 ```
 
 Every framebuffer type implements `BrightnessControl` (and offers the same
 methods inherently), as do the `tiling` wrappers.
 
+* **One rule, two entry points** — `OE_WINDOW_FULL` is the window at which the
+  panel is at full brightness (the row width minus the blanking delays and the
+  latch column). `set_oe_window()` takes pixel clocks in `0..=OE_WINDOW_FULL`
+  (`0` = dark, `1` = dimmest), `set_brightness()` takes `0..=255`, and both scale
+  **every** plane by the same fraction — so colour balance survives even where
+  the planes' spans differ (`plane 0` carries the lead blank, `plane 1` the
+  trail blank in the row-major layouts) and the whole range stays usable when
+  `lead-blank-*` / `trail-blank-*` shrink the lit span below `COLS`.
+  `oe_window() / OE_WINDOW_FULL` is the duty cycle, and requests above
+  `OE_WINDOW_FULL` are clamped.
 * **What changes** — only the `OE` bit of each pixel entry. Colour data, row
   addresses, the latch entry, `lead-blank-*` / `trail-blank-*`, the
   `inter-row-blank-*` gap and the `tail-closes-latch` word are untouched, so
@@ -218,10 +229,10 @@ methods inherently), as do the `tiling` wrappers.
 * **What does not change** — `FrameBuffer::BCM_SEQUENCE`, segment lengths, the
   refresh cadence, peak current. **Drivers need no changes**; only buffer
   contents differ.
-* **Resolution** — one pixel clock per step, i.e. `1 / COLS` of full scale
-  (≈ 1.6 % on a 64-column panel). `set_oe_window()` gives exact control;
-  `set_brightness()` maps `0..=255` onto that grid and rounds any non-zero
-  level up to at least one clock.
+* **Resolution** — one pixel clock per step, i.e. `1 / OE_WINDOW_FULL` of full
+  scale (≈ 1.6 % on a 64-column panel with no blanking, coarser when the blanking
+  delays shrink the span). Both setters round to nearest and lift any non-zero
+  request to at least one clock, so dimming never silently goes dark.
 * **Perception** — brightness is linear in duty cycle, not in perceived
   brightness. Use `set_brightness()` for day/night steps and `set_oe_window()`
   with your own gamma curve for smooth fades.

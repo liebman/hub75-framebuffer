@@ -642,7 +642,7 @@ impl<
         FB_COLS,
     >
 {
-    const OE_WINDOW_MAX: usize = F::OE_WINDOW_MAX;
+    const OE_WINDOW_FULL: usize = F::OE_WINDOW_FULL;
 
     #[inline]
     fn oe_window(&self) -> usize {
@@ -652,6 +652,16 @@ impl<
     #[inline]
     fn set_oe_window(&mut self, on_clocks: usize) {
         self.0.set_oe_window(on_clocks);
+    }
+
+    #[inline]
+    fn brightness(&self) -> u8 {
+        self.0.brightness()
+    }
+
+    #[inline]
+    fn set_brightness(&mut self, level: u8) {
+        self.0.set_brightness(level);
     }
 }
 
@@ -823,7 +833,7 @@ impl<F: FrameBuffer, M: PixelRemapper> FrameBuffer for RemappedFrameBuffer<F, M>
 impl<F: MutableFrameBuffer, M: PixelRemapper> MutableFrameBuffer for RemappedFrameBuffer<F, M> {}
 
 impl<F: BrightnessControl, M: PixelRemapper> BrightnessControl for RemappedFrameBuffer<F, M> {
-    const OE_WINDOW_MAX: usize = F::OE_WINDOW_MAX;
+    const OE_WINDOW_FULL: usize = F::OE_WINDOW_FULL;
 
     #[inline]
     fn oe_window(&self) -> usize {
@@ -833,6 +843,16 @@ impl<F: BrightnessControl, M: PixelRemapper> BrightnessControl for RemappedFrame
     #[inline]
     fn set_oe_window(&mut self, on_clocks: usize) {
         self.0.set_oe_window(on_clocks);
+    }
+
+    #[inline]
+    fn brightness(&self) -> u8 {
+        self.0.brightness()
+    }
+
+    #[inline]
+    fn set_brightness(&mut self, level: u8) {
+        self.0.set_brightness(level);
     }
 }
 
@@ -1017,6 +1037,7 @@ mod tests {
         calls: std::cell::RefCell<std::vec::Vec<Call>>,
         buf: [u8; 8],
         window: core::cell::Cell<usize>,
+        level: core::cell::Cell<u8>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1025,6 +1046,7 @@ mod tests {
         SetPixel { p: Point, color: Color },
         Draw(std::vec::Vec<(Point, Color)>),
         SetOeWindow(usize),
+        SetBrightness(u8),
     }
 
     impl TestFrameBuffer {
@@ -1032,7 +1054,8 @@ mod tests {
             Self {
                 calls: std::cell::RefCell::new(std::vec::Vec::new()),
                 buf: [0; 8],
-                window: core::cell::Cell::new(Self::OE_WINDOW_MAX),
+                window: core::cell::Cell::new(Self::OE_WINDOW_FULL),
+                level: core::cell::Cell::new(255),
             }
         }
 
@@ -1099,20 +1122,29 @@ mod tests {
     impl MutableFrameBuffer for TestFrameBuffer {}
 
     impl BrightnessControl for TestFrameBuffer {
-        const OE_WINDOW_MAX: usize = 64;
+        const OE_WINDOW_FULL: usize = 64;
 
         fn oe_window(&self) -> usize {
             self.window.get()
         }
 
         fn set_oe_window(&mut self, on_clocks: usize) {
-            let clamped = if on_clocks > Self::OE_WINDOW_MAX {
-                Self::OE_WINDOW_MAX
+            let clamped = if on_clocks > Self::OE_WINDOW_FULL {
+                Self::OE_WINDOW_FULL
             } else {
                 on_clocks
             };
             self.window.set(clamped);
             self.calls.borrow_mut().push(Call::SetOeWindow(clamped));
+        }
+
+        fn brightness(&self) -> u8 {
+            self.level.get()
+        }
+
+        fn set_brightness(&mut self, level: u8) {
+            self.level.set(level);
+            self.calls.borrow_mut().push(Call::SetBrightness(level));
         }
     }
 
@@ -1123,8 +1155,8 @@ mod tests {
 
         let mut fb = Display::new();
         assert_eq!(
-            <Display as BrightnessControl>::OE_WINDOW_MAX,
-            <TestFrameBuffer as BrightnessControl>::OE_WINDOW_MAX
+            <Display as BrightnessControl>::OE_WINDOW_FULL,
+            <TestFrameBuffer as BrightnessControl>::OE_WINDOW_FULL
         );
 
         fb.set_oe_window(17);
@@ -1136,16 +1168,17 @@ mod tests {
         );
 
         fb.set_brightness(128);
-        assert_eq!(fb.oe_window(), 32);
+        assert_eq!(BrightnessControl::brightness(&fb), 128);
+        assert_eq!(fb.0.take_calls(), std::vec![Call::SetBrightness(128)]);
 
-        // Oversized requests are clamped by the inner framebuffer.
-        let max = <TestFrameBuffer as BrightnessControl>::OE_WINDOW_MAX;
+        // Oversized raw requests are clamped by the inner framebuffer.
+        let max = <TestFrameBuffer as BrightnessControl>::OE_WINDOW_FULL;
         fb.set_oe_window(usize::MAX);
         assert_eq!(fb.oe_window(), max);
-        assert_eq!(
-            fb.0.take_calls(),
-            std::vec![Call::SetOeWindow(32), Call::SetOeWindow(max)]
-        );
+        assert_eq!(fb.0.take_calls(), std::vec![Call::SetOeWindow(max)]);
+
+        // The normalized level is unaffected by a raw window change.
+        assert_eq!(BrightnessControl::brightness(&fb), 128);
     }
 
     #[test]
@@ -1174,9 +1207,18 @@ mod tests {
         >;
 
         let mut fb = Display::new();
+        assert_eq!(
+            <Display as BrightnessControl>::OE_WINDOW_FULL,
+            <TestFrameBuffer as BrightnessControl>::OE_WINDOW_FULL
+        );
+
         fb.set_oe_window(9);
         assert_eq!(fb.oe_window(), 9);
         assert_eq!(fb.0.take_calls(), std::vec![Call::SetOeWindow(9)]);
+
+        fb.set_brightness(200);
+        assert_eq!(BrightnessControl::brightness(&fb), 200);
+        assert_eq!(fb.0.take_calls(), std::vec![Call::SetBrightness(200)]);
     }
 
     #[test]

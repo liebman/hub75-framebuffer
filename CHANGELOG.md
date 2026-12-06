@@ -13,14 +13,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 * **Runtime brightness via the `OE` window.** New `BrightnessControl` trait
   (`set_brightness(0..=255)`, `brightness()`, `set_oe_window(clocks)`,
-  `oe_window()`) on all six framebuffers and the `tiling` wrappers. Dimming
-  narrows the per-clock `OE` window inside the existing blanking spans instead of
-  scaling colour values, so every plane keeps its BCM weight and colour depth
-  survives down to `1/COLS` of full scale. `BCM_SEQUENCE`, peak current and the
-  refresh cadence are unchanged, so drivers need no changes; `COLS` reproduces
-  full brightness bit for bit, and `set_pixel()` / `erase()` keep the window.
-  Costs +4 bytes per framebuffer and one buffer pass per change. New helpers
-  `brightness_to_window()` / `window_to_brightness()`.
+  `oe_window()`, and the `OE_WINDOW_FULL` constant) on all six framebuffers and
+  the `tiling` wrappers. Dimming narrows the per-clock `OE` window inside the
+  existing blanking spans instead of scaling colour values, so every plane keeps
+  its BCM weight and colour depth survives down to `1/OE_WINDOW_FULL` of full
+  scale. `OE_WINDOW_FULL` is the full-brightness window (row width minus the
+  blanking delays and the latch column, e.g. 63 on a 64-column panel), so
+  `oe_window() / OE_WINDOW_FULL` is the duty cycle; `0` is dark, `1` is the
+  dimmest setting, and larger requests are clamped. Both setters scale *every*
+  plane by the same fraction, which keeps colour balance intact even where the
+  planes' usable on-times differ (`plane 0` carries the lead blank, `plane 1` the
+  trail blank). `BCM_SEQUENCE`, peak current and the refresh cadence are
+  unchanged, so drivers need no changes; full brightness reproduces the
+  compile-time template bit for bit, and `set_pixel()` / `erase()` keep the
+  window. Costs +4 bytes per framebuffer and one buffer pass per change. New
+  helpers `brightness_to_window()` / `window_to_brightness()`.
 
 ## [0.13.0] - 2026-10-07
 
