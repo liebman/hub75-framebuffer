@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] - ReleaseDate
 
+## [0.14.0] - 2026-12-06
+
 ### Added
 
 * **Runtime brightness via the `OE` window.** New `BrightnessControl` trait
@@ -303,7 +305,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * initial version
 
 <!-- next-url -->
-[Unreleased]: https://github.com/liebman/hub75-framebuffer/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/liebman/hub75-framebuffer/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/liebman/hub75-framebuffer/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/liebman/hub75-framebuffer/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/liebman/hub75-framebuffer/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/liebman/hub75-framebuffer/compare/v0.10.0...v0.11.0
