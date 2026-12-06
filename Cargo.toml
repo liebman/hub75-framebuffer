@@ -102,5 +102,9 @@ harness = false
 name = "render_text_latched"
 harness = false
 
+[[bench]]
+name = "brightness_plain"
+harness = false
+
 [package.metadata.docs.rs]
 features = ["doc-images"]

@@ -192,6 +192,67 @@ the memory image, at an exponential memory cost.
 
 ---
 
+## Runtime brightness (OE window)
+
+Every framebuffer word already carries the `OE` (output-enable) bit, so
+brightness can be changed at run time **without touching colour values**: the
+per-scan-row `OE` window is simply narrowed, and each bit-plane keeps its BCM
+weight. Colour depth and colour balance survive any brightness — a 4-plane
+panel keeps all 16 levels per channel even at 5 % duty cycle, where scaling the
+stored colours would collapse them to one or two.
+
+```rust
+use hub75_framebuffer::BrightnessControl;
+
+let full = Fb::OE_WINDOW_FULL;  // 63 on a 64-column panel, no blanking
+fb.set_oe_window(full / 2);     // ~50 % duty, in pixel clocks
+fb.set_brightness(128);         // ...or as an 8-bit level
+```
+
+Every framebuffer type implements `BrightnessControl` (and offers the same
+methods inherently), as do the `tiling` wrappers.
+
+* **One rule, two entry points** — `OE_WINDOW_FULL` is the window at which the
+  panel is at full brightness (the row width minus the blanking delays and the
+  latch column). `set_oe_window()` takes pixel clocks in `0..=OE_WINDOW_FULL`
+  (`0` = dark, `1` = dimmest), `set_brightness()` takes `0..=255`, and both scale
+  **every** plane by the same fraction — so colour balance survives even where
+  the planes' spans differ (`plane 0` carries the lead blank, `plane 1` the
+  trail blank in the row-major layouts) and the whole range stays usable when
+  `lead-blank-*` / `trail-blank-*` shrink the lit span below `COLS`.
+  `oe_window() / OE_WINDOW_FULL` is the duty cycle, and requests above
+  `OE_WINDOW_FULL` are clamped.
+* **What changes** — only the `OE` bit of each pixel entry. Colour data, row
+  addresses, the latch entry, `lead-blank-*` / `trail-blank-*`, the
+  `inter-row-blank-*` gap and the `tail-closes-latch` word are untouched, so
+  ghosting behaviour is identical and `set_pixel()` / `erase()` keep the window.
+* **What does not change** — `FrameBuffer::BCM_SEQUENCE`, segment lengths, the
+  refresh cadence, peak current. **Drivers need no changes**; only buffer
+  contents differ.
+* **Resolution** — one pixel clock per step, i.e. `1 / OE_WINDOW_FULL` of full
+  scale (≈ 1.6 % on a 64-column panel with no blanking, coarser when the blanking
+  delays shrink the span). Both setters round to nearest and lift any non-zero
+  request to at least one clock, so dimming never silently goes dark.
+* **Perception** — brightness is linear in duty cycle, not in perceived
+  brightness. Use `set_brightness()` for day/night steps and `set_oe_window()`
+  with your own gamma curve for smooth fades.
+* **Whole panel** — a HUB75 panel has a single `OE` line for both halves, so
+  brightness is global.
+* **Concurrency** — like `set_pixel()`, the setters borrow the buffer mutably,
+  so they must not run while it is being streamed. With two framebuffers, apply
+  the level to the hidden one before swapping and to the other afterwards; the
+  calls are absolute and idempotent, so the second one is free:
+
+```rust
+fn set_brightness<F: BrightnessControl>(front: &mut F, back: &mut F, level: u8) {
+    back.set_brightness(level);   // not being streamed yet
+    swap_dma_source();            // driver-specific
+    front.set_brightness(level);  // now idle; no-op if already equal
+}
+```
+
+---
+
 ## Crate features
 
 ### `esp32-ordering` (required for original ESP32 only)
@@ -362,7 +423,7 @@ cargo test
 
 All logic including bitfields, address mapping, brightness modulation and
 the `embedded-graphics` integration is covered by a comprehensive test-suite
-(≈ 300 tests).
+(≈ 350 tests).
 
 ---
 

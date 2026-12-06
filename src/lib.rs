@@ -165,6 +165,68 @@
 //! ([`FrameBuffer::BCM_SEQUENCE_LEN`] is `1`, `reps == 1`) with all BCM
 //! timing baked into the memory image, at an exponential memory cost.
 //!
+//! ## Runtime brightness (OE window)
+//!
+//! Every framebuffer word carries an `OE` bit, and the templates set it from a
+//! compile-time blanking window. [`BrightnessControl`] lets you narrow that
+//! window at run time instead of scaling colour values: each bit-plane keeps
+//! its BCM weight, so colour depth and colour balance survive any brightness.
+//! A `PLANES = 4` panel keeps all 16 levels per channel even at 5 % duty cycle.
+//!
+//! ```rust,no_run
+//! use embedded_graphics::prelude::{Point, RgbColor};
+//! use hub75_framebuffer::bitplane::plain::row::DmaFrameBuffer;
+//! use hub75_framebuffer::{BrightnessControl, Color};
+//! use static_cell::StaticCell;
+//!
+//! const COLS: usize = 64;
+//! const NROWS: usize = 16;
+//! const PLANES: usize = 4;
+//! type Fb = DmaFrameBuffer<NROWS, COLS, PLANES>;
+//!
+//! static FB: StaticCell<Fb> = StaticCell::new();
+//! let fb = FB.uninit().write(Fb::new());
+//!
+//! fb.set_pixel(Point::new(0, 0), Color::WHITE);
+//!
+//! fb.set_brightness(32);      // normalized: 0 = dark, 255 = full
+//! assert_eq!(fb.brightness(), 32);
+//!
+//! fb.set_oe_window(COLS / 8); // ...or a raw window in pixel clocks
+//! assert_eq!(fb.oe_window(), 8);
+//! ```
+//!
+//! * **Two entry points, one rule** — [`BrightnessControl::set_brightness`]
+//!   takes `0..=255`, [`BrightnessControl::set_oe_window`] takes pixel clocks up
+//!   to [`BrightnessControl::OE_WINDOW_FULL`], and both scale *every* plane by
+//!   the same fraction. Colour balance therefore survives even where the plane
+//!   spans differ (`plane 0` carries the lead blank, `plane 1` the trail blank),
+//!   and the whole range stays usable when `lead-blank-*` / `trail-blank-*`
+//!   shrink the lit span below `COLS`.
+//! * **What changes** — only the `OE` bit of each pixel entry. Colour data,
+//!   row addresses, the latch entry, `lead-blank-*` / `trail-blank-*`, the
+//!   `inter-row-blank-*` gap and the `tail-closes-latch` word are untouched, so
+//!   ghosting behaviour is identical and drawing/erasing afterwards leaves the
+//!   window in place.
+//! * **What does not change** — [`FrameBuffer::BCM_SEQUENCE`], the segment
+//!   lengths and the refresh cadence. Drivers need no changes; only the buffer
+//!   contents differ.
+//! * **Resolution** — one pixel clock per step, i.e. `1 / OE_WINDOW_FULL` of
+//!   full scale (≈ 1.6 % on a 64-column panel with no blanking, coarser when the
+//!   blanking delays shrink the span). `0` is dark, `1` is the dimmest setting,
+//!   [`BrightnessControl::OE_WINDOW_FULL`] (or more) is full brightness.
+//! * **Linear in duty cycle, not perception** — for smooth fades pre-apply a
+//!   gamma curve (to the level, or via [`BrightnessControl::set_oe_window`]).
+//! * **Whole panel** — a HUB75 panel has one `OE` line for both halves, so
+//!   brightness is global.
+//! * **Concurrency** — like [`FrameBufferOperations::set_pixel`], the setters
+//!   borrow the buffer mutably, so they must not run while it is being
+//!   streamed. With two framebuffers, apply the level to the hidden one before
+//!   swapping and to the other afterwards; the calls are absolute and
+//!   idempotent, so the second is free.
+//!
+
+//!
 //! ## Multiple Panels / Scan-Pattern Remapping
 //! Use [`tiling::RemappedFrameBuffer`] to drive several HUB75 panels as one
 //! large virtual display, or to remap pixels for non-standard scan patterns
@@ -455,6 +517,48 @@ pub(crate) const fn slot_addresses<const NROWS: usize>(slot: usize) -> (u8, u8) 
         };
         (prev_addr, addr)
     }
+}
+
+/// Half-open column range `[lo, hi)` in which a scan row may drive `OE` active.
+///
+/// This is the single source of truth for the blanking geometry shared by the
+/// bitplane and threshold templates: `trail_blank` reserves the first
+/// [`TRAIL_BLANK_DELAY`] columns, `lead_blank` reserves the last
+/// [`LEAD_BLANK_DELAY`] columns, and `reserve_latch` reserves one further
+/// trailing column for the latch entry. Layouts whose latch travels inside the
+/// pixel stream always keep that entry blanked; the latched row-major layout
+/// keeps its latch in the separate address bytes instead and therefore does
+/// not reserve a column.
+#[inline]
+pub(crate) const fn oe_span(
+    cols: usize,
+    trail_blank: bool,
+    lead_blank: bool,
+    reserve_latch: bool,
+) -> (usize, usize) {
+    let lo = if trail_blank { TRAIL_BLANK_DELAY } else { 0 };
+    // `reserve_latch` covers layouts whose latch word rides in the pixel
+    // stream (always blanked); the latched row-major layout has no such entry.
+    let tail = (reserve_latch as usize) + if lead_blank { LEAD_BLANK_DELAY } else { 0 };
+    let hi = cols.saturating_sub(tail);
+    if lo >= hi {
+        (0, 0)
+    } else {
+        (lo, hi)
+    }
+}
+
+/// Narrows the OE-active span `[lo, hi)` to `on_clocks` columns, centred.
+///
+/// Returns the half-open range `[start, end)` that stays lit. An `on_clocks`
+/// value at or above the span width yields the span itself, so a full-width
+/// window reproduces the compile-time template exactly.
+#[inline]
+pub(crate) const fn oe_window_range(lo: usize, hi: usize, on_clocks: usize) -> (usize, usize) {
+    let span = hi - lo;
+    let width = if on_clocks > span { span } else { on_clocks };
+    let start = lo + (span - width) / 2;
+    (start, start + width)
 }
 
 /// Static `(len, reps)` pair describing one BCM segment without a pointer.
@@ -848,6 +952,188 @@ pub const fn bcm_rep_count<FB: FrameBuffer>() -> usize {
     total
 }
 
+/// Runtime brightness control by narrowing the per-pixel-clock `OE` window.
+///
+/// Every framebuffer word already carries an `OE` bit, so dimming reclaims
+/// on-time *inside* each scan row instead of scaling colour values. All
+/// bit-planes keep their BCM weights, so colour depth and colour balance are
+/// preserved at any brightness: a panel with `PLANES = 4` keeps all 16 levels
+/// per channel even at 5 % duty cycle, where scaling the stored colours would
+/// collapse them to one or two.
+///
+/// The window is always intersected with the compile-time blanking geometry
+/// (`lead-blank-*`, `trail-blank-*`, the latch entry, the `inter-row-blank-*`
+/// gap and the `tail-closes-latch` word), so ghosting behaviour is unchanged
+/// and only the lit portion of each scan row shrinks. Peak current and refresh
+/// rate are unchanged, and no extra work is added to the refresh loop — the
+/// BCM segment lengths never change, only the `OE` bits inside the buffer.
+///
+/// # Two controls
+///
+/// * [`Self::set_brightness`] — **normalized**. `0..=255` maps onto *each
+///   plane's own usable on-time*, so every plane is dimmed by the same
+///   fraction: colour balance is preserved exactly and the full `0..=255`
+///   range stays usable even when `lead-blank-*` / `trail-blank-*` shrink the
+///   lit span below `COLS`.
+/// * [`Self::set_oe_window`] — **raw**. A literal count of pixel clocks lit in
+///   every plane row, clamped to each plane's span. Use it when you want a
+///   specific duty cycle (e.g. from your own gamma table); planes with a
+///   shorter span saturate first, so this one can shift colour balance near
+///   full brightness.
+///
+/// # Resolution
+///
+/// The window moves in whole pixel clocks, so a normalized step is `1 / span`
+/// of full scale — about 1.6 % on a 64-column panel with no blanking, a little
+/// coarser when `lead-blank-*` / `trail-blank-*` shrink the span.
+/// [`Self::set_brightness`] rounds to nearest and nudges any non-zero level up
+/// to at least one clock, so a level can never silently go dark.
+///
+/// # Concurrency
+///
+/// Like [`FrameBufferOperations::set_pixel`], the setters take `&mut self`, so
+/// the framebuffer must not be streamed by DMA while they run — see the
+/// [pointer validity contract](FrameBuffer::bcm_segment_ptr). With two
+/// framebuffers, apply the level to the *hidden* buffer before swapping and to
+/// the now-hidden one after; the calls are absolute and idempotent, so the
+/// second one is free:
+///
+/// ```rust,no_run
+/// # use hub75_framebuffer::BrightnessControl;
+/// # fn swap_dma_source() {}
+/// fn set_brightness<F: BrightnessControl>(front: &mut F, back: &mut F, level: u8) {
+///     back.set_brightness(level); // not being streamed yet
+///     swap_dma_source();          // driver-specific
+///     front.set_brightness(level); // now idle; no-op if already equal
+/// }
+/// ```
+///
+/// # Perceptual response
+///
+/// Brightness is linear in duty cycle, not in perceived brightness. Use
+/// [`Self::set_brightness`] for day/night steps, and [`Self::set_oe_window`]
+/// with your own gamma curve for smooth fades.
+pub trait BrightnessControl {
+    /// Window at which the panel is at **full brightness**.
+    ///
+    /// This is the usable on-time of the widest plane, in pixel clocks: the row
+    /// width minus the blanking delays and the latch column — 63 on a
+    /// 64-column panel with no `lead-blank-*` / `trail-blank-*` feature, 43
+    /// with `lead-blank-4,trail-blank-16`. Requesting it (or more) reproduces
+    /// the compile-time template bit for bit, so dimming is exactly
+    /// `oe_window() / OE_WINDOW_FULL`.
+    ///
+    /// It is `0` only for degenerate blanking that consumes the whole row.
+    const OE_WINDOW_FULL: usize;
+
+    /// `OE` window currently in effect, in pixel clocks.
+    ///
+    /// Always within `0..=OE_WINDOW_FULL`: `0` is dark, `OE_WINDOW_FULL` is
+    /// full brightness. After [`Self::set_brightness`] it is the width applied
+    /// to the widest plane.
+    fn oe_window(&self) -> usize;
+
+    /// Sets the `OE` window in pixel clocks: `0` = dark, `1` = dimmest setting,
+    /// [`Self::OE_WINDOW_FULL`] = full brightness.
+    ///
+    /// Values above [`Self::OE_WINDOW_FULL`] are clamped to it. The window is
+    /// scaled into every plane (`round(on_clocks * span / OE_WINDOW_FULL)`), so
+    /// all bit-planes are dimmed by the same fraction and colour balance is
+    /// preserved — including the row-major layouts, where plane 0 carries the
+    /// lead blank and plane 1 the trail blank, giving the planes different
+    /// usable on-times.
+    fn set_oe_window(&mut self, on_clocks: usize);
+
+    /// Sets a normalized brightness level: `0` = dark, `255` = full.
+    ///
+    /// Each plane row lights `level`/255 of *its own* usable on-time, so the
+    /// rendered image is scaled uniformly and colour balance is untouched.
+    fn set_brightness(&mut self, level: u8);
+
+    /// Returns the normalized brightness level that reproduces the current
+    /// window.
+    fn brightness(&self) -> u8;
+}
+
+/// How the runtime `OE` window is configured.
+///
+/// Stored alongside the buffer so `format()` can reproduce it while it rebuilds
+/// the templates, and so `set_oe_window()` (pixel clocks) and
+/// `set_brightness()` (8-bit level) can both report back exactly what was set.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum OeWindow {
+    /// Window in pixel clocks, relative to `OE_WINDOW_FULL`.
+    Clocks(u32),
+    /// Normalized brightness: `level`/255 of each plane's usable on-time.
+    Level(u8),
+}
+
+/// Window width in pixel clocks for plane span `span`, where `full` is the
+/// widest plane's usable on-time ([`BrightnessControl::OE_WINDOW_FULL`]).
+///
+/// Both variants scale proportionally: `full` lights the whole span, `full / 2`
+/// lights half of it, and any non-zero request lights at least one clock. One
+/// request therefore dims a short and a long plane span by the same fraction,
+/// which is what keeps colour balance intact.
+#[inline]
+pub(crate) const fn oe_window_width(setting: OeWindow, span: usize, full: usize) -> usize {
+    match setting {
+        OeWindow::Clocks(on_clocks) => scale_to_span(on_clocks as usize, span, full),
+        OeWindow::Level(level) => brightness_to_window(level, span),
+    }
+}
+
+/// Converts `request` out of `full` clocks into a width within `span`.
+///
+/// Rounds to nearest and clamps to the span; a non-zero request lights at least
+/// one clock, so a dim plane can never silently go dark.
+#[inline]
+const fn scale_to_span(request: usize, span: usize, full: usize) -> usize {
+    if request == 0 || span == 0 || full == 0 {
+        return 0;
+    }
+    let width = (request * span + full / 2) / full;
+    if width == 0 {
+        1
+    } else if width > span {
+        span
+    } else {
+        width
+    }
+}
+
+/// Maps an 8-bit brightness level onto a window width, in pixel clocks, within
+/// `span` usable clocks.
+///
+/// Rounds to nearest, so `255` maps to `span` (the full-brightness window) and
+/// `128` to half of it. Any non-zero level is nudged up to at least one clock,
+/// so a level can never silently go dark.
+#[must_use]
+#[inline]
+pub const fn brightness_to_window(level: u8, span: usize) -> usize {
+    let window = (level as usize * span + 127) / 255;
+    if window == 0 && level != 0 {
+        1
+    } else {
+        window
+    }
+}
+
+/// Maps a window width, in pixel clocks, back onto an 8-bit brightness level
+/// relative to `span` usable clocks.
+///
+/// Rounds to nearest, so `span` (the full-brightness window) maps to `255`.
+#[must_use]
+#[inline]
+pub const fn window_to_brightness(on_clocks: usize, span: usize) -> u8 {
+    if span == 0 {
+        0
+    } else {
+        let window = if on_clocks > span { span } else { on_clocks };
+        ((window * 255 + span / 2) / span) as u8
+    }
+}
+
 /// Trait for mutable framebuffers that support `embedded_graphics` drawing.
 pub trait MutableFrameBuffer:
     FrameBuffer + DrawTarget<Color = Color, Error = core::convert::Infallible>
@@ -1208,5 +1494,260 @@ mod tests {
         // Verify this matches typical panel dimensions
         assert!(COLS > 0);
         assert_eq!(NROWS * 2, ROWS);
+    }
+
+    // -----------------------------------------------------------------------
+    // OE-window brightness helpers
+    // -----------------------------------------------------------------------
+
+    /// Many span widths: 255 must never exceed the usable span.
+    #[test]
+    fn test_brightness_to_window_endpoints() {
+        assert_eq!(brightness_to_window(0, 64), 0);
+        assert_eq!(brightness_to_window(255, 64), 64);
+        assert_eq!(brightness_to_window(0, 32), 0);
+        assert_eq!(brightness_to_window(255, 32), 32);
+        assert_eq!(brightness_to_window(0, 1), 0);
+        assert_eq!(brightness_to_window(255, 1), 1);
+
+        for span in 1..=512 {
+            assert_eq!(brightness_to_window(255, span), span, "span {span}");
+        }
+    }
+
+    /// Normalizing against the *usable* span keeps the whole 0..=255 range.
+    #[test]
+    fn test_brightness_normalizes_to_usable_span() {
+        // 64 columns with `lead-blank-4,trail-blank-16` leaves 43 lit clocks.
+        let span = 43;
+        assert_eq!(brightness_to_window(255, span), span);
+        // Half scale is half the usable on-time, not half of COLS.
+        assert_eq!(brightness_to_window(128, span), 22);
+        // No premature saturation: 200 is still below full.
+        assert_eq!(brightness_to_window(200, span), 34);
+        assert!(brightness_to_window(200, span) < span);
+        // Mapping onto COLS (the old behaviour) saturated at ~200.
+        assert_eq!(brightness_to_window(200, 64).min(span), span);
+    }
+
+    /// `Clocks` clamps to the span; `Level` scales proportionally.
+    #[test]
+    fn test_oe_window_width_clocks_and_levels() {
+        // Spans of a 64-column row-major panel with `lead-blank-4,trail-blank-16`.
+        let (short, long) = (43usize, 63usize);
+
+        // Equal spans (the common case): one request is one clock.
+        for request in [0u32, 1, 10, 42, 63] {
+            assert_eq!(
+                oe_window_width(OeWindow::Clocks(request), long, long),
+                request as usize
+            );
+        }
+
+        // `full` lights the whole span, more is clamped, 0 stays dark.
+        assert_eq!(oe_window_width(OeWindow::Clocks(63), short, long), short);
+        assert_eq!(
+            oe_window_width(OeWindow::Clocks(u32::MAX), short, long),
+            short
+        );
+        assert_eq!(oe_window_width(OeWindow::Clocks(0), short, long), 0);
+        assert_eq!(oe_window_width(OeWindow::Clocks(10), 0, long), 0);
+        // A non-zero request never goes dark, even on a very short span.
+        assert_eq!(oe_window_width(OeWindow::Clocks(1), 5, long), 1);
+        // Proportional in between: 30/63 of 43 = 20.5 -> 20.
+        assert_eq!(oe_window_width(OeWindow::Clocks(30), short, long), 20);
+
+        assert_eq!(oe_window_width(OeWindow::Level(0), short, long), 0);
+        assert_eq!(oe_window_width(OeWindow::Level(128), short, long), 22);
+        assert_eq!(oe_window_width(OeWindow::Level(255), short, long), short);
+
+        // Both variants dim a short and a long span by the same fraction.
+        for setting in [
+            OeWindow::Clocks(1),
+            OeWindow::Clocks(16),
+            OeWindow::Clocks(32),
+            OeWindow::Level(1),
+            OeWindow::Level(64),
+            OeWindow::Level(128),
+            OeWindow::Level(200),
+            OeWindow::Level(255),
+        ] {
+            let a = oe_window_width(setting, short, long) as f32 / short as f32;
+            let b = oe_window_width(setting, long, long) as f32 / long as f32;
+            assert!(
+                (a - b).abs() <= 1.5 / short as f32,
+                "{setting:?} should scale both spans alike: {a} vs {b}"
+            );
+        }
+    }
+
+    /// Any non-zero level must light at least one pixel clock.
+    #[test]
+    fn test_brightness_to_window_never_rounds_to_dark() {
+        for cols in [16, 32, 64, 128] {
+            for level in 1..=255u8 {
+                assert!(
+                    brightness_to_window(level, cols) >= 1,
+                    "level {level} on {cols} cols must light at least one clock"
+                );
+            }
+        }
+    }
+
+    /// The level -> window -> level round trip is monotonic and hits 255.
+    #[test]
+    fn test_brightness_window_roundtrip() {
+        for cols in [16, 32, 64, 128] {
+            assert_eq!(window_to_brightness(cols, cols), 255, "full window {cols}");
+            assert_eq!(window_to_brightness(0, cols), 0, "empty window {cols}");
+
+            let mut prev = 0;
+            for level in 0..=255u8 {
+                let window = brightness_to_window(level, cols);
+                let back = window_to_brightness(window, cols);
+                assert!(
+                    back >= prev || level == 0,
+                    "round trip must be monotonic at level {level} on {cols} cols"
+                );
+                // One window clock spans 255/cols levels, so the round trip can
+                // only lose that much (rounded up).
+                let tolerance = 255 / cols + 1;
+                assert!(
+                    usize::from(back) + tolerance >= usize::from(level),
+                    "round trip must stay near the requested level ({level} -> {back})"
+                );
+                prev = back;
+            }
+        }
+    }
+
+    /// Half of full scale is half the window.
+    #[test]
+    fn test_brightness_to_window_is_linear() {
+        assert_eq!(brightness_to_window(128, 64), 32);
+        assert_eq!(brightness_to_window(128, 32), 16);
+        assert_eq!(window_to_brightness(32, 64), 128);
+    }
+
+    /// Out-of-range windows clamp instead of panicking.
+    #[test]
+    fn test_window_to_brightness_clamps() {
+        assert_eq!(window_to_brightness(usize::MAX, 64), 255);
+        assert_eq!(window_to_brightness(65, 64), 255);
+        assert_eq!(window_to_brightness(5, 0), 0);
+    }
+
+    /// The span helper reproduces the compile-time blanking geometry.
+    #[test]
+    fn test_oe_span_matches_templates() {
+        const COLS: usize = 128;
+        let expected = (TRAIL_BLANK_DELAY, COLS - LEAD_BLANK_DELAY - 1);
+        assert_eq!(oe_span(COLS, true, true, true), expected);
+
+        // Without any blanking delay the full row minus the latch is active.
+        assert_eq!(oe_span(COLS, false, false, true), (0, COLS - 1));
+        // Layouts whose latch lives in the address bytes may light every column.
+        assert_eq!(oe_span(COLS, false, false, false), (0, COLS));
+        // A lead blank alone still reserves the latch column.
+        assert_eq!(
+            oe_span(COLS, false, true, true),
+            (0, COLS - LEAD_BLANK_DELAY - 1)
+        );
+    }
+
+    /// Degenerate spans (blanking wider than the row) collapse to empty.
+    #[test]
+    fn test_oe_span_degenerate_collapses() {
+        assert_eq!(oe_span(0, false, false, true), (0, 0));
+        assert_eq!(oe_span(1, false, false, true), (0, 0));
+        // One column more than the reserved trailing run: the trail blank and
+        // the lead/latch run meet, leaving nothing lit.
+        let cols = LEAD_BLANK_DELAY + TRAIL_BLANK_DELAY + 1;
+        assert_eq!(oe_span(cols, true, true, true), (0, 0));
+    }
+
+    /// The window is centred inside the span and never widens it.
+    #[test]
+    fn test_oe_window_range_centres_and_clamps() {
+        assert_eq!(oe_window_range(0, 63, 63), (0, 63));
+        assert_eq!(oe_window_range(0, 63, 64), (0, 63));
+        assert_eq!(oe_window_range(0, 63, usize::MAX), (0, 63));
+        assert_eq!(oe_window_range(10, 20, 10), (10, 20));
+        assert_eq!(oe_window_range(10, 20, 5), (12, 17));
+        assert_eq!(oe_window_range(10, 20, 1), (14, 15));
+        assert_eq!(oe_window_range(10, 20, 0), (15, 15));
+        assert_eq!(oe_window_range(7, 7, 4), (7, 7));
+
+        // The narrowed range always sits inside the span.
+        for on_clocks in 0..=32 {
+            let (start, end) = oe_window_range(4, 36, on_clocks);
+            assert!(start >= 4 && end <= 36 && start <= end);
+            assert!(end - start <= on_clocks);
+        }
+    }
+
+    /// A minimal implementor exercises the normalized + raw contract.
+    #[test]
+    fn test_brightness_control_contract() {
+        /// Mirrors what the framebuffers do: level scales each span, raw clocks
+        /// are clamped to the span.
+        struct Fake {
+            setting: OeWindow,
+            span: usize,
+        }
+
+        impl BrightnessControl for Fake {
+            const OE_WINDOW_FULL: usize = 43;
+
+            fn oe_window(&self) -> usize {
+                match self.setting {
+                    OeWindow::Clocks(c) => c as usize,
+                    OeWindow::Level(_) => {
+                        oe_window_width(self.setting, self.span, Self::OE_WINDOW_FULL)
+                    }
+                }
+            }
+
+            fn set_oe_window(&mut self, on_clocks: usize) {
+                self.setting = OeWindow::Clocks(on_clocks.min(Self::OE_WINDOW_FULL) as u32);
+            }
+
+            fn set_brightness(&mut self, level: u8) {
+                self.setting = OeWindow::Level(level);
+            }
+
+            fn brightness(&self) -> u8 {
+                match self.setting {
+                    OeWindow::Level(level) => level,
+                    OeWindow::Clocks(c) => window_to_brightness(c as usize, self.span),
+                }
+            }
+        }
+
+        // A 64-column panel with `lead-blank-4,trail-blank-16` lights 43 clocks.
+        let mut fb = Fake {
+            setting: OeWindow::Level(255),
+            span: 43,
+        };
+        assert_eq!(fb.brightness(), 255);
+        assert_eq!(fb.oe_window(), 43);
+
+        fb.set_brightness(0);
+        assert_eq!(fb.oe_window(), 0);
+        assert_eq!(fb.brightness(), 0);
+
+        // Normalized: half of the usable on-time, not half of COLS.
+        fb.set_brightness(128);
+        assert_eq!(fb.oe_window(), 22);
+        assert_eq!(fb.brightness(), 128);
+
+        // Raw: clamped to full brightness.
+        fb.set_oe_window(usize::MAX);
+        assert_eq!(fb.oe_window(), 43);
+        assert_eq!(fb.brightness(), 255);
+
+        fb.set_oe_window(22);
+        assert_eq!(fb.oe_window(), 22);
+        assert_eq!(fb.brightness(), 130);
     }
 }

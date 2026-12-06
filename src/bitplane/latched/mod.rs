@@ -86,7 +86,7 @@ pub use frame::DmaFrameBuffer;
 pub(crate) use crate::pinmap::{
     LATCHED_COLOR0_MASK, LATCHED_COLOR1_MASK, LATCHED_LATCH_BIT, LATCHED_OE_BIT, LATCHED_PINMAP,
 };
-pub(crate) use crate::{INTER_ROW_BLANK, LEAD_BLANK_DELAY, TRAIL_BLANK_DELAY};
+pub(crate) use crate::{oe_span, oe_window_range, oe_window_width, OeWindow, INTER_ROW_BLANK};
 
 #[cfg(not(feature = "invert-oe"))]
 pub(crate) const OE_ACTIVE: u8 = LATCHED_OE_BIT;
@@ -138,6 +138,16 @@ impl Entry {
         Self(0)
     }
 
+    /// Drives the `OE` bit to the active/blank level, leaving the colour and
+    /// latch bits untouched.
+    ///
+    /// This is the only place the runtime window touches a word, so the
+    /// `invert-oe` polarity lives in exactly one expression.
+    #[inline]
+    pub(crate) const fn set_oe_active(&mut self, active: bool) {
+        self.0 = (self.0 & !LATCHED_OE_BIT) | if active { OE_ACTIVE } else { OE_BLANK };
+    }
+
     // The masks come from `crate::pinmap::LATCHED_PINMAP`.
     #[inline]
     fn set_color0_bits(&mut self, bits: u8) {
@@ -181,18 +191,56 @@ pub(crate) const fn make_addr_table() -> [[Address; 4]; 32] {
 
 pub(crate) const ADDR_TABLE: [[Address; 4]; 32] = make_addr_table();
 
+/// The `[start, end)` window lit for a latched **row-major** plane row.
+///
+/// The row-major layout keeps its latch in the four trailing address bytes, so
+/// no column is reserved for it; only the blanking delays shrink the span.
+/// [`OeWindow::Level`] is scaled against this plane's own span.
+#[inline]
+pub(crate) const fn oe_window_8_row<const COLS: usize>(
+    setting: OeWindow,
+    trail_blank: bool,
+    lead_blank: bool,
+    full: usize,
+) -> (usize, usize) {
+    let (lo, hi) = oe_span(COLS, trail_blank, lead_blank, false);
+    oe_window_range(lo, hi, oe_window_width(setting, hi - lo, full))
+}
+
+/// The `[start, end)` window lit for a latched **plane-major** plane row.
+///
+/// Mirrors [`make_data_template`], which reserves the final column for the
+/// latch entry even though the latch itself is clocked in by the address bytes.
+#[inline]
+pub(crate) const fn oe_window_8_frame<const COLS: usize>(setting: OeWindow) -> (usize, usize) {
+    let (lo, hi) = oe_span(COLS, true, true, true);
+    // Every plane shares this span, so it is also `OE_WINDOW_FULL`.
+    oe_window_range(lo, hi, oe_window_width(setting, hi - lo, hi - lo))
+}
+
+/// Usable on-time of a latched plane-major pixel row, in pixel clocks.
+#[inline]
+pub(crate) const fn span_8_frame<const COLS: usize>() -> usize {
+    let (lo, hi) = oe_span(COLS, true, true, true);
+    hi - lo
+}
+
+/// Builds the plane-major pixel template with the runtime `OE` window folded in.
+///
+/// [`OeWindow::Level(255)`] builds the full-brightness template.
 #[allow(clippy::absurd_extreme_comparisons)]
-pub(crate) const fn make_data_template<const COLS: usize>() -> [Entry; COLS] {
+pub(crate) const fn make_data_template<const COLS: usize>(setting: OeWindow) -> [Entry; COLS] {
     let mut data = [Entry::new(); COLS];
+    // Hoisted out of the loop: the window is constant for the whole row.
+    let (start, end) = oe_window_8_frame::<COLS>(setting);
     let mut i = 0;
     while i < COLS {
         let mapped_i = map_index(i);
-        data[mapped_i].0 =
-            if i >= TRAIL_BLANK_DELAY && i < COLS.saturating_sub(LEAD_BLANK_DELAY + 1) {
-                OE_ACTIVE
-            } else {
-                OE_BLANK
-            };
+        data[mapped_i].0 = if i >= start && i < end {
+            OE_ACTIVE
+        } else {
+            OE_BLANK
+        };
         i += 1;
     }
     data
