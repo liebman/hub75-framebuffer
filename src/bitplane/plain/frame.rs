@@ -386,13 +386,15 @@ impl<const NROWS: usize, const COLS: usize, const PLANES: usize>
         let green = color.g();
         let blue = color.b();
 
-        for plane_idx in 0..PLANES {
-            let bit = (8 - PLANES + plane_idx) as u32;
+        // Bit index of the LSB plane, so plane `p` carries bit `lsb_bit + p`.
+        let lsb_bit = 8 - PLANES;
+        let col_idx = map_index(x);
+        for (plane_idx, plane) in self.planes.iter_mut().enumerate() {
+            let bit = (lsb_bit + plane_idx) as u32;
             let bits = ((u8::from(((blue >> bit) & 1) != 0)) << 2)
                 | ((u8::from(((green >> bit) & 1) != 0)) << 1)
                 | u8::from(((red >> bit) & 1) != 0);
-            let col_idx = map_index(x);
-            let entry = &mut self.planes[plane_idx].rows[row_idx].data[col_idx];
+            let entry = &mut plane.rows[row_idx].data[col_idx];
             if is_top {
                 entry.set_color0_bits(bits);
             } else {

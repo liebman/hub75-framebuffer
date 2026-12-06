@@ -666,12 +666,12 @@ impl<const NROWS: usize, const COLS: usize, const PLANES: usize>
         let blue = color.b();
 
         let col_idx = map_index(x);
-        for plane_idx in 0..PLANES {
+        for (plane_idx, plane) in self.rows[row_idx].planes.iter_mut().enumerate() {
             let bit = (8 - PLANES + plane_idx) as u32;
             let bits = ((u8::from(((blue >> bit) & 1) != 0)) << 2)
                 | ((u8::from(((green >> bit) & 1) != 0)) << 1)
                 | u8::from(((red >> bit) & 1) != 0);
-            let entry = &mut self.rows[row_idx].plane_mut(plane_idx).data[col_idx];
+            let entry = &mut plane.data[col_idx];
             if is_top {
                 entry.set_color0_bits(bits);
             } else {
