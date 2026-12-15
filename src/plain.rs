@@ -352,6 +352,29 @@ impl<const COLS: usize> Row<COLS> {
         }
     }
 
+    fn init_in_place(dst: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
+        let ptr = dst.as_mut_ptr();
+        // SAFETY: `dst` points to uninitialized storage for a `Row`, and every
+        // field is written before the reference is returned.
+        unsafe {
+            let data = core::ptr::addr_of_mut!((*ptr).data).cast::<Entry>();
+            let mut i = 0;
+            while i < COLS {
+                data.add(i).write(Entry::new());
+                i += 1;
+            }
+            let gap = core::ptr::addr_of_mut!((*ptr).gap).cast::<Entry>();
+            let mut i = 0;
+            // INTER_ROW_BLANK is 0 unless an inter-row-blank-* feature is enabled.
+            #[allow(clippy::absurd_extreme_comparisons)]
+            while i < INTER_ROW_BLANK {
+                gap.add(i).write(Entry::new());
+                i += 1;
+            }
+            &mut *ptr
+        }
+    }
+
     pub const fn format(&mut self, prev_addr: u8, setting: crate::OeWindow) {
         let template = make_data_template::<COLS>(prev_addr, setting);
         let mut i = 0;
@@ -412,7 +435,7 @@ impl<const COLS: usize> Row<COLS> {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 #[repr(C)]
 struct Frame<const ROWS: usize, const COLS: usize, const NROWS: usize> {
     rows: [Row<COLS>; NROWS],
@@ -422,6 +445,19 @@ impl<const ROWS: usize, const COLS: usize, const NROWS: usize> Frame<ROWS, COLS,
     pub const fn new() -> Self {
         Self {
             rows: [Row::new(); NROWS],
+        }
+    }
+
+    fn init_in_place(dst: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
+        let ptr = dst.as_mut_ptr();
+        // SAFETY: `dst` points to uninitialized storage for a `Frame`, and all
+        // rows are initialized below.
+        unsafe {
+            let rows = core::ptr::addr_of_mut!((*ptr).rows).cast::<Row<COLS>>();
+            crate::init_array_in_place(rows, NROWS, |slot| {
+                Row::init_in_place(slot);
+            });
+            &mut *ptr
         }
     }
 
@@ -474,7 +510,7 @@ impl<const ROWS: usize, const COLS: usize, const NROWS: usize> Default
 
 /// All BCM frames for this framebuffer, optionally followed by a tail word
 /// (see the `tail-closes-latch` feature).
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 #[repr(C)]
 struct FrameData<const ROWS: usize, const COLS: usize, const NROWS: usize, const FRAME_COUNT: usize>
 {
@@ -495,6 +531,25 @@ impl<const ROWS: usize, const COLS: usize, const NROWS: usize, const FRAME_COUNT
             padding: Entry::new(),
             #[cfg(feature = "tail-closes-latch")]
             tail: Entry::new(),
+        }
+    }
+
+    fn init_in_place(dst: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
+        let ptr = dst.as_mut_ptr();
+        // SAFETY: `dst` points to uninitialized storage for a `FrameData`; all
+        // frames and optional trailer entries are initialized below.
+        unsafe {
+            let frames = core::ptr::addr_of_mut!((*ptr).frames).cast::<Frame<ROWS, COLS, NROWS>>();
+            crate::init_array_in_place(frames, FRAME_COUNT, |slot| {
+                Frame::init_in_place(slot);
+            });
+            #[cfg(feature = "tail-closes-latch")]
+            {
+                core::ptr::addr_of_mut!((*ptr).tail).write(Entry::new());
+                #[cfg(feature = "esp32-ordering")]
+                core::ptr::addr_of_mut!((*ptr).padding).write(Entry::new());
+            }
+            &mut *ptr
         }
     }
 }
@@ -560,6 +615,53 @@ impl<
         const FRAME_COUNT: usize,
     > DmaFrameBuffer<ROWS, COLS, NROWS, BITS, FRAME_COUNT>
 {
+    const fn validate() {
+        assert!(BITS <= 8);
+        assert!(COLS <= u32::MAX as usize, "COLS must fit in u32");
+        #[cfg(feature = "esp32-ordering")]
+        assert!(
+            COLS.is_multiple_of(2),
+            "esp32-ordering feature requires COLS to be even"
+        );
+    }
+}
+
+impl<
+        const ROWS: usize,
+        const COLS: usize,
+        const NROWS: usize,
+        const BITS: u8,
+        const FRAME_COUNT: usize,
+    > crate::InitInPlace for DmaFrameBuffer<ROWS, COLS, NROWS, BITS, FRAME_COUNT>
+{
+    #[allow(clippy::used_underscore_binding)]
+    fn init_in_place(dst: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
+        Self::validate();
+        let ptr = dst.as_mut_ptr();
+        // SAFETY: `dst` points to uninitialized storage for a `DmaFrameBuffer`;
+        // `_align`, `data`, and `oe` are all initialized before `format()`, and
+        // `&mut *ptr` is only created after every field is initialized.
+        unsafe {
+            core::ptr::addr_of_mut!((*ptr)._align).write(0u64);
+            let data = core::ptr::addr_of_mut!((*ptr).data)
+                .cast::<core::mem::MaybeUninit<FrameData<ROWS, COLS, NROWS, FRAME_COUNT>>>();
+            FrameData::init_in_place(&mut *data);
+            core::ptr::addr_of_mut!((*ptr).oe).write(OeWindow::Level(255));
+            let fb = &mut *ptr;
+            fb.format();
+            fb
+        }
+    }
+}
+
+impl<
+        const ROWS: usize,
+        const COLS: usize,
+        const NROWS: usize,
+        const BITS: u8,
+        const FRAME_COUNT: usize,
+    > DmaFrameBuffer<ROWS, COLS, NROWS, BITS, FRAME_COUNT>
+{
     /// Create a new, ready-to-use framebuffer.
     ///
     /// This creates a new framebuffer and automatically formats it with proper timing signals.
@@ -587,25 +689,22 @@ impl<
     ///
     /// # Memory placement (⚠️ large buffer)
     ///
-    /// This framebuffer is a large inline array: one 16-bit word per pixel
+    /// This framebuffer is an inline array: one 16-bit word per pixel
     /// clock per frame, for `(2^BITS)-1` frames. For a 64×64 panel at
     /// 3-bit depth that is already tens of kilobytes, and it grows
-    /// exponentially with `BITS`. **Never bind it to a task-local `let`** —
-    /// that places the whole buffer on the task stack and overflows it.
+    /// exponentially with `BITS`. Binding it to a task-local `let` places
+    /// the whole buffer on the task stack, which can overflow a small
+    /// embedded stack (fine if the stack is large enough).
     ///
-    /// The framebuffer is mutable, so give it a `'static` home that hands
-    /// out `&'static mut` **without** `unsafe` — `static mut` is not an
-    /// option. Use `static_cell::StaticCell`. See the crate-level
-    /// **Memory placement** section for a worked example.
+    /// For embedded use, give the mutable framebuffer a `'static` home that
+    /// hands out `&'static mut`: use `static_cell::ConstStaticCell::new(Self::new())`
+    /// for a compile-time image, or `StaticCell::new()` with
+    /// [`Self::init_in_place`] for `.bss` storage without a flash image.
+    /// Never use `static mut`. See the crate-level **Memory placement**
+    /// section for worked examples.
     #[must_use]
     pub const fn new() -> Self {
-        assert!(BITS <= 8);
-        assert!(COLS <= u32::MAX as usize, "COLS must fit in u32");
-        #[cfg(feature = "esp32-ordering")]
-        assert!(
-            COLS % 2 == 0,
-            "esp32-ordering feature requires COLS to be even"
-        );
+        Self::validate();
 
         let mut instance = Self {
             _align: 0,
@@ -615,6 +714,32 @@ impl<
 
         instance.format();
         instance
+    }
+
+    /// Creates a framebuffer directly in `dst` without a stack temporary.
+    ///
+    /// This is the `.bss`-friendly counterpart to [`Self::new`]: it writes
+    /// every field directly into the supplied storage, then runs the normal
+    /// formatting pass, so the result is identical to `Self::new()` without
+    /// ever materialising a framebuffer-sized value on the stack.
+    ///
+    /// The call is safe; the raw-pointer writes are internal to the crate.
+    ///
+    /// # Panics
+    /// Panics under the same conditions as [`Self::new`].
+    ///
+    /// # Example
+    /// ```rust,no_run
+    /// use hub75_framebuffer::plain::DmaFrameBuffer;
+    /// use static_cell::StaticCell;
+    ///
+    /// type Fb = DmaFrameBuffer<32, 64, 16, 3, 7>;
+    /// static FB: StaticCell<Fb> = StaticCell::new();
+    /// let fb = Fb::init_in_place(FB.uninit());
+    /// ```
+    #[must_use]
+    pub fn init_in_place(dst: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
+        <Self as crate::InitInPlace>::init_in_place(dst)
     }
 
     /// Returns the number of BCM chunks in this framebuffer (always 1 for
@@ -2537,5 +2662,16 @@ mod tests {
         for entry in &TestFrameBuffer::BCM_SEQUENCE[TestFrameBuffer::BCM_SEQUENCE_LEN..] {
             assert_eq!(*entry, crate::BcmLenReps::ZERO, "padding must be zero");
         }
+    }
+
+    #[test]
+    fn init_in_place_matches_new() {
+        let mut storage = core::mem::MaybeUninit::<TestFrameBuffer>::uninit();
+        let in_place = TestFrameBuffer::init_in_place(&mut storage);
+        let direct = TestFrameBuffer::new();
+        assert_eq!(in_place.data, direct.data);
+        assert_eq!(in_place.oe, direct.oe);
+        assert_eq!(in_place.oe_window(), direct.oe_window());
+        assert_eq!(in_place.brightness(), direct.brightness());
     }
 }

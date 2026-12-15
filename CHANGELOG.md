@@ -9,6 +9,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] - ReleaseDate
 
+### Added
+
+* **In-place framebuffer construction.** New safe `InitInPlace` trait and
+  inherent `DmaFrameBuffer::init_in_place(dst: &mut MaybeUninit<Self>) -> &mut Self`
+  on all six framebuffers (`bitplane::plain::{frame,row}`,
+  `bitplane::latched::{frame,row}`, `plain`, `latched`) and the
+  `tiling::RemappedFrameBuffer` / `tiling::TiledFrameBuffer` wrappers. Use it
+  with `static_cell::StaticCell::uninit()` to initialize directly into `.bss`
+  storage without creating a framebuffer-sized temporary on the stack or a
+  precomputed image in flash:
+
+  ```rust
+  static FB: StaticCell<Fb> = StaticCell::new();
+  let fb = Fb::init_in_place(FB.uninit());
+  ```
+
+  The public API is safe; raw-pointer initialization is internal. Existing
+  `const fn new()` constructors and `Default` implementations are unchanged.
+
+* Documentation now compares the two recommended `'static` placement options:
+  compile-time `ConstStaticCell::new(Fb::new())` (no runtime stack temporary,
+  but a flash-backed `.data` image) and runtime `StaticCell::new()` +
+  `Fb::init_in_place(FB.uninit())` (`.bss`, no flash image, no
+  framebuffer-sized stack temporary). It also warns that
+  `StaticCell::init_with(Fb::new)` / `FB.uninit().write(Fb::new())` still
+  create a full temporary on the stack at runtime on compilers that do not
+  elide the return value.
+
 ## [0.14.0] - 2026-12-06
 
 ### Added

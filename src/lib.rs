@@ -88,13 +88,48 @@
 //! - `latched`: `(2^BITS - 1) × NROWS × (COLS + 4)` bytes.
 //!
 //! For example, a 64×64 panel at 8-bit colour depth is already tens of
-//! kilobytes. **Never bind a framebuffer to a task-local `let`** — the whole
-//! buffer would be placed on that task's stack and overflow it.
+//! kilobytes. Binding a framebuffer to a task-local `let` stores the whole
+//! buffer on that task's stack, which can overflow a small embedded task
+//! stack; if the stack is large enough (or you are on a host), a local
+//! framebuffer is fine. For embedded use, a `'static` home is usually better.
 //!
 //! Framebuffers are **mutable** (drawing takes `&mut self`), so they need a
 //! `'static` home that hands out `&'static mut` **without** `unsafe`.
-//! `static mut` is *not* an option. Use `static_cell::StaticCell`, which
-//! guarantees the value is taken at most once and lives in `.bss`:
+//! `static mut` is *not* an option. There are two recommended ways to provide
+//! that home.
+//!
+//! ### Compile-time initialization with `ConstStaticCell` (simplest)
+//!
+//! [`bitplane::plain::frame::DmaFrameBuffer::new`] is a
+//! `const fn`, so `static_cell::ConstStaticCell` can compute the fully
+//! formatted framebuffer at compile time. This uses no runtime stack temporary,
+//! but the formatted buffer is not all-zero, so it occupies an initialized
+//! `.data` image in flash as well as RAM:
+//!
+//! ```rust,no_run
+//! use embedded_graphics::pixelcolor::RgbColor;
+//! use embedded_graphics::prelude::Point;
+//! use hub75_framebuffer::bitplane::plain::frame::DmaFrameBuffer;
+//! use hub75_framebuffer::Color;
+//! use static_cell::ConstStaticCell;
+//!
+//! const COLS: usize = 64;
+//! const NROWS: usize = 32;
+//! const PLANES: usize = 8;
+//! type Fb = DmaFrameBuffer<NROWS, COLS, PLANES>;
+//!
+//! static FB: ConstStaticCell<Fb> = ConstStaticCell::new(Fb::new());
+//! let fb = FB.take();
+//!
+//! fb.set_pixel(Point::new(0, 0), Color::RED);
+//! ```
+//!
+//! ### Runtime initialization in `.bss` with `init_in_place` (no flash image)
+//!
+//! When flash image size matters (large panels or several framebuffers), use
+//! `StaticCell::uninit()` together with the in-place constructor. It writes
+//! directly into the uninitialized `.bss` storage and never creates a
+//! framebuffer-sized temporary on the stack:
 //!
 //! ```rust,no_run
 //! use embedded_graphics::pixelcolor::RgbColor;
@@ -108,13 +143,18 @@
 //! const PLANES: usize = 8;
 //! type Fb = DmaFrameBuffer<NROWS, COLS, PLANES>;
 //!
-//! // `StaticCell` hands out `&'static mut` without `unsafe`; the value is
-//! // taken at most once and lives in .bss, not on the stack.
 //! static FB: StaticCell<Fb> = StaticCell::new();
-//! let fb = FB.uninit().write(Fb::new());
+//! let fb = Fb::init_in_place(FB.uninit());
 //!
 //! fb.set_pixel(Point::new(0, 0), Color::RED);
 //! ```
+//!
+//! Do **not** use `StaticCell::init(Fb::new())`,
+//! `StaticCell::init_with(Fb::new)` or `FB.uninit().write(Fb::new())` for
+//! large framebuffers: `Fb::new()` returns `Self` by value at runtime, so the
+//! compiler builds the whole buffer on the stack and copies it into the cell.
+//! Rust does not guarantee copy elision; an ESP32-C6 measurement for an
+//! 8,200-byte framebuffer used about 26.7 KB of stack with those forms.
 //!
 //! ## Driving the Panel (DMA Integration)
 //!
@@ -185,7 +225,7 @@
 //! type Fb = DmaFrameBuffer<NROWS, COLS, PLANES>;
 //!
 //! static FB: StaticCell<Fb> = StaticCell::new();
-//! let fb = FB.uninit().write(Fb::new());
+//! let fb = Fb::init_in_place(FB.uninit());
 //!
 //! fb.set_pixel(Point::new(0, 0), Color::WHITE);
 //!
@@ -430,6 +470,48 @@ pub mod tiling;
 
 /// Color type used in the framebuffer
 pub type Color = Rgb888;
+
+/// Construct a framebuffer directly in its final storage.
+///
+/// Implemented by every framebuffer and by the tiling wrappers. Calling
+/// [`Self::init_in_place`] initializes `dst` in place and returns a mutable
+/// reference to it, so large buffers can be constructed directly in a
+/// `StaticCell`'s `.bss` storage without a framebuffer-sized stack temporary.
+///
+/// See the crate-level **Memory placement** section for the recommended
+/// patterns and their trade-offs.
+pub trait InitInPlace: Sized {
+    /// Initializes `dst` and returns a mutable reference to the initialized
+    /// value.
+    ///
+    /// This function is safe to call: it writes every field of `Self` before
+    /// returning the reference. `dst` should point to uninitialized storage,
+    /// such as the reference returned by `static_cell::StaticCell::uninit()` or
+    /// a local [`core::mem::MaybeUninit`]. Passing storage that already holds
+    /// an initialized value overwrites it without dropping it.
+    fn init_in_place(dst: &mut core::mem::MaybeUninit<Self>) -> &mut Self;
+}
+
+/// Initializes `count` contiguous values in place.
+///
+/// # Safety
+///
+/// `dst` must point to `count` consecutive, properly aligned, uninitialized
+/// `T` slots, and `init` must fully initialize each slot.
+#[inline]
+pub(crate) unsafe fn init_array_in_place<T>(
+    dst: *mut T,
+    count: usize,
+    mut init: impl FnMut(&mut core::mem::MaybeUninit<T>),
+) {
+    let mut i = 0;
+    while i < count {
+        let slot = dst.add(i).cast::<core::mem::MaybeUninit<T>>();
+        // SAFETY: the caller guarantees each slot is valid for writing.
+        init(unsafe { &mut *slot });
+        i += 1;
+    }
+}
 
 /// Word size configuration for the framebuffer
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

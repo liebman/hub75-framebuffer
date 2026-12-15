@@ -81,6 +81,29 @@ impl<const COLS: usize> Row<COLS> {
         }
     }
 
+    fn init_in_place(dst: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
+        let ptr = dst.as_mut_ptr();
+        // SAFETY: `dst` points to uninitialized storage for a `Row`, and every
+        // field is written before the reference is returned.
+        unsafe {
+            let data = core::ptr::addr_of_mut!((*ptr).data).cast::<Entry>();
+            let mut i = 0;
+            while i < COLS {
+                data.add(i).write(Entry::new());
+                i += 1;
+            }
+            let gap = core::ptr::addr_of_mut!((*ptr).gap).cast::<Entry>();
+            let mut i = 0;
+            // INTER_ROW_BLANK is 0 unless an inter-row-blank-* feature is enabled.
+            #[allow(clippy::absurd_extreme_comparisons)]
+            while i < INTER_ROW_BLANK {
+                gap.add(i).write(Entry::new());
+                i += 1;
+            }
+            &mut *ptr
+        }
+    }
+
     /// Formats this row for the provided multiplexed row address at full
     /// brightness.
     ///
@@ -165,6 +188,24 @@ impl<const NROWS: usize, const COLS: usize> PlaneData<NROWS, COLS> {
             padding: Entry::new(),
         }
     }
+
+    fn init_in_place(dst: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
+        let ptr = dst.as_mut_ptr();
+        // SAFETY: `dst` points to uninitialized storage for a `PlaneData`; the
+        // rows and optional trailer entries are all initialized below.
+        unsafe {
+            let rows = core::ptr::addr_of_mut!((*ptr).rows).cast::<Row<COLS>>();
+            crate::init_array_in_place(rows, NROWS, |slot| {
+                Row::init_in_place(slot);
+            });
+            #[cfg(feature = "tail-closes-latch")]
+            {
+                core::ptr::addr_of_mut!((*ptr).tail).write(Entry::new());
+                core::ptr::addr_of_mut!((*ptr).padding).write(Entry::new());
+            }
+            &mut *ptr
+        }
+    }
 }
 
 /// Coalesced BCM suffix for plane `plane_idx`: returns
@@ -214,6 +255,17 @@ pub struct DmaFrameBuffer<const NROWS: usize, const COLS: usize, const PLANES: u
 impl<const NROWS: usize, const COLS: usize, const PLANES: usize>
     DmaFrameBuffer<NROWS, COLS, PLANES>
 {
+    const fn validate() {
+        assert!(NROWS >= 1 && NROWS <= 32, "NROWS must be within 1..=32");
+        assert!(PLANES >= 1 && PLANES <= 8, "PLANES must be within 1..=8");
+        assert!(COLS <= u32::MAX as usize, "COLS must fit in u32");
+        #[cfg(feature = "esp32-ordering")]
+        assert!(
+            COLS.is_multiple_of(2),
+            "esp32-ordering feature requires COLS to be even"
+        );
+    }
+
     /// Creates a new frame buffer, pre-formatted and ready for use.
     ///
     /// # Panics
@@ -225,29 +277,51 @@ impl<const NROWS: usize, const COLS: usize, const PLANES: usize>
     ///
     /// # Memory placement (⚠️ large buffer)
     ///
-    /// This framebuffer is a large inline array (roughly
+    /// This framebuffer is an inline array (roughly
     /// `PLANES × NROWS × (COLS + gap) × 2` bytes). A 64×64 panel at
-    /// `PLANES = 8` is tens of kilobytes, which will overflow a task stack if
-    /// bound to a local `let`. The framebuffer is mutable, so give it a
-    /// `'static` home that hands out `&'static mut` (e.g.
-    /// `static_cell::StaticCell`) — never `static mut`. See the crate-level
-    /// **Memory placement** section for a worked example.
+    /// `PLANES = 8` is tens of kilobytes, which can overflow a small task
+    /// stack if bound to a local `let` (fine if the stack is large enough).
+    /// For embedded use, give the mutable framebuffer a `'static` home that
+    /// hands out `&'static mut`: use
+    /// `static_cell::ConstStaticCell::new(Self::new())` for a compile-time
+    /// image, or `StaticCell::new()` with [`Self::init_in_place`] for `.bss`
+    /// storage without a flash image. Never use `static mut`. See the
+    /// crate-level **Memory placement** section for worked examples.
     #[must_use]
     pub const fn new() -> Self {
-        assert!(NROWS >= 1 && NROWS <= 32, "NROWS must be within 1..=32");
-        assert!(PLANES >= 1 && PLANES <= 8, "PLANES must be within 1..=8");
-        assert!(COLS <= u32::MAX as usize, "COLS must fit in u32");
-        #[cfg(feature = "esp32-ordering")]
-        assert!(
-            COLS % 2 == 0,
-            "esp32-ordering feature requires COLS to be even"
-        );
+        Self::validate();
         let mut instance = Self {
             planes: [PlaneData::new(); PLANES],
             oe: OeWindow::Level(255),
         };
         instance.format();
         instance
+    }
+
+    /// Creates a framebuffer directly in `dst` without a stack temporary.
+    ///
+    /// This is the `.bss`-friendly counterpart to [`Self::new`]: it writes
+    /// every field directly into the supplied storage, then runs the normal
+    /// formatting pass, so the result is identical to `Self::new()` without
+    /// ever materialising a framebuffer-sized value on the stack.
+    ///
+    /// The call is safe; the raw-pointer writes are internal to the crate.
+    ///
+    /// # Panics
+    /// Panics under the same conditions as [`Self::new`].
+    ///
+    /// # Example
+    /// ```rust,no_run
+    /// use hub75_framebuffer::bitplane::plain::frame::DmaFrameBuffer;
+    /// use static_cell::StaticCell;
+    ///
+    /// type Fb = DmaFrameBuffer<32, 64, 8>;
+    /// static FB: StaticCell<Fb> = StaticCell::new();
+    /// let fb = Fb::init_in_place(FB.uninit());
+    /// ```
+    #[must_use]
+    pub fn init_in_place(dst: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
+        <Self as crate::InitInPlace>::init_in_place(dst)
     }
 
     /// Returns the number of BCM chunks (one per bit-plane).
@@ -438,6 +512,28 @@ impl<const NROWS: usize, const COLS: usize, const PLANES: usize> Default
 {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl<const NROWS: usize, const COLS: usize, const PLANES: usize> crate::InitInPlace
+    for DmaFrameBuffer<NROWS, COLS, PLANES>
+{
+    fn init_in_place(dst: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
+        Self::validate();
+        let ptr = dst.as_mut_ptr();
+        // SAFETY: `dst` points to uninitialized storage for a `DmaFrameBuffer`;
+        // every plane and the `oe` field are initialized before `format()`, and
+        // `&mut *ptr` is only created after all fields are initialized.
+        unsafe {
+            let planes = core::ptr::addr_of_mut!((*ptr).planes).cast::<PlaneData<NROWS, COLS>>();
+            crate::init_array_in_place(planes, PLANES, |slot| {
+                PlaneData::init_in_place(slot);
+            });
+            core::ptr::addr_of_mut!((*ptr).oe).write(OeWindow::Level(255));
+            let fb = &mut *ptr;
+            fb.format();
+            fb
+        }
     }
 }
 
@@ -1347,5 +1443,16 @@ mod tests {
         BrightnessControl::set_oe_window(&mut via_trait, 7);
         inherent.set_oe_window(7);
         assert_eq!(via_trait.planes, inherent.planes);
+    }
+
+    #[test]
+    fn init_in_place_matches_new() {
+        let mut storage = core::mem::MaybeUninit::<TestBuffer>::uninit();
+        let in_place = TestBuffer::init_in_place(&mut storage);
+        let direct = TestBuffer::new();
+        assert_eq!(in_place.planes, direct.planes);
+        assert_eq!(in_place.oe, direct.oe);
+        assert_eq!(in_place.oe_window(), direct.oe_window());
+        assert_eq!(in_place.brightness(), direct.brightness());
     }
 }

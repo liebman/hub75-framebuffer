@@ -1,8 +1,8 @@
 //! Compile-time mapping of the HUB75 signals onto the bits of the DMA word.
 //!
-//! The [`plain`](crate::plain) and [`bitplane::plain`](crate::bitplane::plain)
+//! The [`plain`] and [`bitplane::plain`]
 //! framebuffers store one 16-bit word per pixel-clock cycle, while
-//! [`latched`](crate::latched) and [`bitplane::latched`](crate::bitplane::latched)
+//! [`latched`] and [`bitplane::latched`]
 //! store 8-bit words. In every case each HUB75 signal occupies a fixed bit, and
 //! *which* bit depends on the board (for the 16-bit layouts) or on the external
 //! latch circuit (for the 8-bit layouts). This module is the single source of

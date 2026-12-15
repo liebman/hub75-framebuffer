@@ -100,10 +100,49 @@ const ROWS:   usize = 32;                 // panel height
 const COLS:   usize = 64;                 // panel width
 const NROWS:  usize = compute_rows(ROWS); // 16 row pairs
 const PLANES: usize = 8;                  // colour depth: 1..=8 bits per channel
-
-// Create a framebuffer (already initialized/cleared)
-let mut framebuffer = DmaFrameBuffer::<NROWS, COLS, PLANES>::new();
+type Fb = DmaFrameBuffer<NROWS, COLS, PLANES>;
 ```
+
+### Create the framebuffer
+
+A framebuffer is an inline array, so a large one can overwhelm a task stack. If
+your task stack is large enough — or you are running on a host with plenty of
+memory — a local framebuffer is fine. For embedded use, it is usually best to
+give a mutable framebuffer a `'static` home; there are two recommended ways:
+
+**Compile-time `ConstStaticCell` (simplest, but uses flash):**
+
+```rust
+use static_cell::ConstStaticCell;
+
+static FB: ConstStaticCell<Fb> = ConstStaticCell::new(Fb::new());
+let framebuffer = FB.take();
+```
+
+`Fb::new()` is const-evaluated at compile time, so this uses no runtime stack
+temporary. However, the formatted buffer is not all-zero, so it lives as an
+initialized `.data` image (flash plus RAM), costing roughly `size_of::<Fb>()`
+bytes of flash per framebuffer.
+
+**Runtime `.bss` with `init_in_place` (no flash image):**
+
+```rust
+use static_cell::StaticCell;
+
+static FB: StaticCell<Fb> = StaticCell::new();
+let framebuffer = Fb::init_in_place(FB.uninit());
+```
+
+This writes directly into uninitialized `.bss` storage. The call is safe (the
+raw-pointer initialization is internal to the crate), and there is no
+framebuffer-sized stack temporary. Use this when flash image size matters or
+when you have several framebuffers.
+
+Avoid `StaticCell::init_with(Fb::new)` and `FB.uninit().write(Fb::new())` for
+large buffers: `Fb::new()` returns by value at runtime, so the compiler builds
+a full temporary on the stack and copies it into the cell. Rust does not
+guarantee copy elision; on an ESP32-C6 a 8,200-byte framebuffer used about
+26.7 KB of stack with those forms.
 
 You can now draw using any `embedded-graphics` primitive:
 
@@ -114,12 +153,12 @@ use hub75_framebuffer::Color;
 
 Rectangle::new(Point::new(0, 0), Size::new(COLS as u32, ROWS as u32))
     .into_styled(PrimitiveStyle::with_fill(Color::BLACK))
-    .draw(&mut framebuffer)
+    .draw(&mut *framebuffer)
     .unwrap();
 
 Circle::new(Point::new(20, 10), 8)
     .into_styled(PrimitiveStyle::with_fill(Color::GREEN))
-    .draw(&mut framebuffer)
+    .draw(&mut *framebuffer)
     .unwrap();
 ```
 
