@@ -444,6 +444,81 @@ impl<
 
 #[allow(deprecated)]
 impl<
+        F: crate::InitInPlace,
+        M: PixelRemapper,
+        const PANEL_ROWS: usize,
+        const PANEL_COLS: usize,
+        const NROWS: usize,
+        const BITS: u8,
+        const FRAME_COUNT: usize,
+        const TILE_ROWS: usize,
+        const TILE_COLS: usize,
+        const FB_COLS: usize,
+    >
+    TiledFrameBuffer<
+        F,
+        M,
+        PANEL_ROWS,
+        PANEL_COLS,
+        NROWS,
+        BITS,
+        FRAME_COUNT,
+        TILE_ROWS,
+        TILE_COLS,
+        FB_COLS,
+    >
+{
+    /// Creates a tiled framebuffer directly in `dst` without a stack temporary.
+    ///
+    /// The inner framebuffer is initialized in place using its own
+    /// [`crate::InitInPlace`] implementation.
+    #[must_use]
+    pub fn init_in_place(dst: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
+        <Self as crate::InitInPlace>::init_in_place(dst)
+    }
+}
+
+#[allow(deprecated)]
+impl<
+        F: crate::InitInPlace,
+        M: PixelRemapper,
+        const PANEL_ROWS: usize,
+        const PANEL_COLS: usize,
+        const NROWS: usize,
+        const BITS: u8,
+        const FRAME_COUNT: usize,
+        const TILE_ROWS: usize,
+        const TILE_COLS: usize,
+        const FB_COLS: usize,
+    > crate::InitInPlace
+    for TiledFrameBuffer<
+        F,
+        M,
+        PANEL_ROWS,
+        PANEL_COLS,
+        NROWS,
+        BITS,
+        FRAME_COUNT,
+        TILE_ROWS,
+        TILE_COLS,
+        FB_COLS,
+    >
+{
+    fn init_in_place(dst: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
+        let ptr = dst.as_mut_ptr();
+        // SAFETY: `dst` points to uninitialized storage for the wrapper; the
+        // inner framebuffer and `PhantomData` field are initialized below.
+        unsafe {
+            let inner = core::ptr::addr_of_mut!((*ptr).0).cast::<core::mem::MaybeUninit<F>>();
+            <F as crate::InitInPlace>::init_in_place(&mut *inner);
+            core::ptr::addr_of_mut!((*ptr).1).write(PhantomData);
+            &mut *ptr
+        }
+    }
+}
+
+#[allow(deprecated)]
+impl<
         F: DrawTarget<Error = Infallible, Color = Color>,
         M: PixelRemapper,
         const PANEL_ROWS: usize,
@@ -775,6 +850,45 @@ impl<F: Default, M: PixelRemapper> RemappedFrameBuffer<F, M> {
 impl<F: Default, M: PixelRemapper> Default for RemappedFrameBuffer<F, M> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl<F: crate::InitInPlace, M: PixelRemapper> RemappedFrameBuffer<F, M> {
+    /// Creates a remapped framebuffer directly in `dst` without a stack
+    /// temporary.
+    ///
+    /// The inner framebuffer is initialized in place using its own
+    /// [`crate::InitInPlace`] implementation. This is the `.bss`-friendly
+    /// counterpart to [`Self::new`] and is safe to call.
+    ///
+    /// # Example
+    /// ```rust,no_run
+    /// use hub75_framebuffer::bitplane::plain::frame::DmaFrameBuffer;
+    /// use hub75_framebuffer::tiling::{ChainTopRightDown, RemappedFrameBuffer};
+    /// use static_cell::StaticCell;
+    ///
+    /// type Fb = DmaFrameBuffer<16, 192, 4>;
+    /// type Display = RemappedFrameBuffer<Fb, ChainTopRightDown<32, 64, 3, 1>>;
+    /// static FB: StaticCell<Display> = StaticCell::new();
+    /// let display = Display::init_in_place(FB.uninit());
+    /// ```
+    #[must_use]
+    pub fn init_in_place(dst: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
+        <Self as crate::InitInPlace>::init_in_place(dst)
+    }
+}
+
+impl<F: crate::InitInPlace, M: PixelRemapper> crate::InitInPlace for RemappedFrameBuffer<F, M> {
+    fn init_in_place(dst: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
+        let ptr = dst.as_mut_ptr();
+        // SAFETY: `dst` points to uninitialized storage for the wrapper; the
+        // inner framebuffer and `PhantomData` field are initialized below.
+        unsafe {
+            let inner = core::ptr::addr_of_mut!((*ptr).0).cast::<core::mem::MaybeUninit<F>>();
+            <F as crate::InitInPlace>::init_in_place(&mut *inner);
+            core::ptr::addr_of_mut!((*ptr).1).write(PhantomData);
+            &mut *ptr
+        }
     }
 }
 
@@ -1120,6 +1234,12 @@ mod tests {
     }
 
     impl MutableFrameBuffer for TestFrameBuffer {}
+
+    impl crate::InitInPlace for TestFrameBuffer {
+        fn init_in_place(dst: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
+            dst.write(Self::new())
+        }
+    }
 
     impl BrightnessControl for TestFrameBuffer {
         const OE_WINDOW_FULL: usize = 64;
@@ -1959,5 +2079,52 @@ mod tests {
         fb.set_pixel(Point::new(1, 20), Color::GREEN);
         fb.set_pixel(Point::new(1, 40), Color::BLUE);
         fb.set_pixel(Point::new(1, 60), Color::WHITE);
+    }
+
+    #[test]
+    fn remapped_frame_buffer_init_in_place() {
+        type QS = QuarterScan<64, 64>;
+        type Display = RemappedFrameBuffer<TestFrameBuffer, QS>;
+
+        let mut storage = core::mem::MaybeUninit::<Display>::uninit();
+        let fb = Display::init_in_place(&mut storage);
+        assert_eq!(fb.size(), Size::new(64, 64));
+
+        fb.set_oe_window(17);
+        assert_eq!(fb.oe_window(), 17);
+        assert_eq!(fb.0.take_calls(), std::vec![Call::SetOeWindow(17)]);
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn tiled_frame_buffer_init_in_place() {
+        const TILED_COLS: usize = 3;
+        const TILED_ROWS: usize = 3;
+        const ROWS: usize = 32;
+        const PANEL_COLS: usize = 64;
+        const BITS: u8 = 2;
+        const NROWS: usize = ROWS / 2;
+        const FRAME_COUNT: usize = crate::compute_frame_count(BITS);
+        const FB_COLS: usize = compute_tiled_cols(PANEL_COLS, TILED_ROWS, TILED_COLS);
+
+        type Display = TiledFrameBuffer<
+            TestFrameBuffer,
+            ChainTopRightDown<ROWS, PANEL_COLS, TILED_ROWS, TILED_COLS>,
+            ROWS,
+            PANEL_COLS,
+            NROWS,
+            BITS,
+            FRAME_COUNT,
+            TILED_ROWS,
+            TILED_COLS,
+            FB_COLS,
+        >;
+
+        let mut storage = core::mem::MaybeUninit::<Display>::uninit();
+        let fb = Display::init_in_place(&mut storage);
+        assert_eq!(fb.size(), Size::new(192, 96));
+
+        fb.set_oe_window(9);
+        assert_eq!(fb.oe_window(), 9);
     }
 }
